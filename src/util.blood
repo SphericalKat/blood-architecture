@@ -1,0 +1,225 @@
+namespace layered_architecture
+
+priv fn line_at(text: str, index: u64) -> u64 {
+    let line: u64 = 1
+    let i: u64 = 0
+    let limit: u64 = if index < text.len() { index } else { text.len() }
+    while i < limit {
+        if text.byte(i) == '\n' { line += 1 }
+        i += 1
+    }
+    line
+}
+
+priv fn is_ident_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+priv fn is_ident_char(c: u8) -> bool {
+    is_ident_start(c) || (c >= '0' && c <= '9')
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn is_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind is std.sys.FileKind.File
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+priv fn contains_str(xs: Vec<str>, needle: str) -> bool {
+    for x in xs {
+        if x == needle { return true }
+    }
+    false
+}
+
+priv fn join_strings(xs: Vec<str>, sep: str) -> str {
+    let out: str = ""
+    for i in 0..xs.len() {
+        if i > 0 { out.push(sep) }
+        out.push(xs[i])
+    }
+    out
+}
+
+priv fn normalize_rel(raw: str) -> Option<str> {
+    let s: str = raw.trim().replace("\\", "/")
+    if s.len() == 0 { return .None }
+    if s.byte(0) == '/' { return .None }
+    if s.len() >= 2 && s.byte(1) == ':' { return .None }
+    let parts = s.split("/")
+    let out: str = ""
+    for part in parts {
+        if part.len() == 0 || part == "." { continue }
+        if part == ".." { return .None }
+        if out.len() > 0 { out.push("/") }
+        out.push(part)
+    }
+    if out.len() == 0 { .Some(".") } else { .Some(out) }
+}
+
+priv fn normalize_glob(raw: str) -> Option<str> {
+    let s: str = raw.trim().replace("\\", "/")
+    if s.len() == 0 { return .None }
+    if s.byte(0) == '/' { return .None }
+    if s.len() >= 2 && s.byte(1) == ':' { return .None }
+    let parts = s.split("/")
+    let out: str = ""
+    for part in parts {
+        if part.len() == 0 || part == "." { continue }
+        if part == ".." { return .None }
+        if out.len() > 0 { out.push("/") }
+        out.push(part)
+    }
+    if out.len() == 0 { .None } else { .Some(out) }
+}
+
+priv fn glob_match(pattern: str, text: str) -> bool {
+    let p: u64 = 0
+    let s: u64 = 0
+    let star_p: u64 = std.u64.MAX
+    let star_s: u64 = 0
+    while s < text.len() {
+        if p < pattern.len() && (pattern.byte(p) == '?' || pattern.byte(p) == text.byte(s)) {
+            p += 1
+            s += 1
+        } else if p < pattern.len() && pattern.byte(p) == '*' {
+            star_p = p
+            p += 1
+            star_s = s
+        } else if star_p != std.u64.MAX {
+            p = star_p + 1
+            star_s += 1
+            s = star_s
+        } else {
+            return false
+        }
+    }
+    while p < pattern.len() && pattern.byte(p) == '*' { p += 1 }
+    p == pattern.len()
+}
+
+priv fn default_ignored_name(name: str) -> bool {
+    return name == ".git" || name == ".hg" || name == ".svn" || name == "node_modules"
+        || name == "bower_components" || name == "dist" || name == "build" || name == "out"
+        || name == "coverage" || name == ".next" || name == ".nuxt" || name == ".svelte-kit"
+        || name == ".output" || name == ".vercel" || name == ".netlify" || name == ".turbo"
+        || name == ".parcel-cache" || name == ".cache" || name == ".opencode" || name == ".idea"
+        || name == ".vscode" || name == ".venv" || name == "venv" || name == "__pycache__"
+        || name == ".pytest_cache" || name == ".mypy_cache" || name == ".ruff_cache"
+        || name == "target" || name == "vendor"
+}
+
+priv fn default_ignored(rel: str) -> bool {
+    for part in rel.split("/") {
+        if default_ignored_name(part) { return true }
+    }
+    false
+}
+
+priv fn is_ignored(rel: str, ignore: Vec<str>) -> bool {
+    if default_ignored(rel) { return true }
+    for pattern in ignore {
+        if glob_match(pattern, rel) { return true }
+    }
+    false
+}
+
+priv fn extension_lower(file: str) -> str {
+    let ext: str = std.path.extension(file) ?? ""
+    std.text.ascii_lower_str(ext)
+}
+
+priv fn is_source_ext(ext: str) -> bool {
+    return ext == "ts" || ext == "tsx" || ext == "mts" || ext == "cts" || ext == "js" || ext == "jsx"
+        || ext == "mjs" || ext == "cjs" || ext == "vue" || ext == "svelte" || ext == "py"
+        || ext == "go" || ext == "rs" || ext == "c" || ext == "h" || ext == "cc" || ext == "cpp"
+        || ext == "cxx" || ext == "hpp" || ext == "hh" || ext == "hxx" || ext == "dart"
+}
+
+priv fn is_js_ext(ext: str) -> bool {
+    return ext == "ts" || ext == "tsx" || ext == "mts" || ext == "cts" || ext == "js" || ext == "jsx"
+        || ext == "mjs" || ext == "cjs" || ext == "vue" || ext == "svelte"
+}
+
+priv fn is_source_path(file: str) -> bool {
+    is_source_ext(extension_lower(file))
+}
+
+priv fn is_manifest_path(file: str) -> bool {
+    let name: str = std.path.file_name(file) ?? ""
+    return name == "package.json" || name == "tsconfig.json" || name == "jsconfig.json"
+        || name == "pyproject.toml" || name == "go.mod" || name == "Cargo.toml" || name == "pubspec.yaml"
+}
+
+priv fn join_root(root: str, rel: str) -> str {
+    if rel == "." { root.clone() } else { std.path.join(root, rel) }
+}
+
+priv fn rel_to_root(root: str, abs: str) -> str {
+    std.path.relative(root, abs)
+}
+
+priv fn is_inside(root: str, candidate: str) -> bool {
+    let rel: str = std.path.relative(root, candidate)
+    return rel == "" || (rel != ".." && !rel.starts_with("../"))
+}
+
+priv fn owner_for_path(rel: str, config: Config) -> Option<str> {
+    let best_name: Option<str> = .None
+    let best_len: u64 = 0
+    let has_best: bool = false
+    for pkg in config.packages {
+        for raw in pkg.paths {
+            let prefix: str = if raw == "." { "" } else { raw.clone() }
+            let matched: bool = if prefix.len() == 0 {
+                true
+            } else {
+                rel == prefix || (rel.len() > prefix.len() && rel.starts_with(prefix) && rel.byte(prefix.len()) == '/')
+            }
+            if matched && (!has_best || prefix.len() > best_len) {
+                best_name = .Some(pkg.name.clone())
+                best_len = prefix.len()
+                has_best = true
+            }
+        }
+    }
+    move best_name
+}
+
+priv fn layer_index(layers: Vec<str>, name: str) -> Option<u64> {
+    for i in 0..layers.len() {
+        if layers[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn first_line(text: str) -> str {
+    for i in 0..text.len() {
+        if text.byte(i) == '\n' { return text[0..i].clone() }
+    }
+    text.clone()
+}

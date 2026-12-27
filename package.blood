@@ -1,0 +1,6 @@
+Package {
+    name: "layered_architecture"
+    version: "0.1.0"
+    src: "src"
+    entry: "layered_architecture.main"
+}

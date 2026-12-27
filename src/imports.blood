@@ -1,0 +1,433 @@
+namespace layered_architecture
+
+priv fn scan_imports(source: str, ext: str) -> Vec<ScannedImport> {
+    if is_js_ext(ext) { return scan_js_imports(source) }
+    if ext == "py" { return scan_python_imports(source) }
+    if ext == "go" { return scan_go_imports(source) }
+    if ext == "rs" { return scan_rust_imports(source) }
+    if ext == "c" || ext == "h" || ext == "cc" || ext == "cpp" || ext == "cxx" || ext == "hpp" || ext == "hh" || ext == "hxx" {
+        return scan_c_imports(source)
+    }
+    if ext == "dart" { return scan_dart_imports(source) }
+    []
+}
+
+priv fn make_import(spec: str, names: Vec<str>, line: u64) -> ScannedImport {
+    ScannedImport { spec: spec.clone(), names: names.clone(), line }
+}
+
+priv fn scan_js_imports(source: str) -> Vec<ScannedImport> {
+    let out: Vec<ScannedImport> = []
+    let n: u64 = source.len()
+    let i: u64 = 0
+    while i < n {
+        let c: u8 = source.byte(i)
+        if c == '/' && i + 1 < n && source.byte(i + 1) == '/' {
+            i = skip_line_comment(source, i + 2)
+        } else if c == '/' && i + 1 < n && source.byte(i + 1) == '*' {
+            i = skip_block_comment(source, i + 2)
+        } else if c == '\'' || c == '"' || c == '`' {
+            i = skip_quoted(source, i)
+        } else if is_ident_start(c) {
+            let start: u64 = i
+            while i < n && is_ident_char(source.byte(i)) { i += 1 }
+            let word: view str = source[start..i]
+            if word == "import" {
+                let j: u64 = skip_js_trivia(source, i)
+                if j < n {
+                    let next: u8 = source.byte(j)
+                    if next == '.' {
+                        i = j + 1
+                    } else if next == '\'' || next == '"' {
+                        let parsed = read_quoted(source, j)
+                        if parsed is .Some(pair) {
+                            let (spec, end): (str, u64) = pair
+                            out.push(make_import(spec, [], line_at(source, start)))
+                            i = end
+                        }
+                    } else if next == '(' {
+                        let k: u64 = skip_js_trivia(source, j + 1)
+                        if k < n && (source.byte(k) == '\'' || source.byte(k) == '"' || source.byte(k) == '`') {
+                            let parsed = read_quoted(source, k)
+                            if parsed is .Some(pair) {
+                                let (spec, end): (str, u64) = pair
+                                out.push(make_import(spec, [], line_at(source, start)))
+                                i = end
+                            }
+                        }
+                    } else {
+                        let found = find_from_specifier(source, j)
+                        if found is .Some(pair) {
+                            let (spec, end): (str, u64) = pair
+                            out.push(make_import(spec, [], line_at(source, start)))
+                            i = end
+                        }
+                    }
+                }
+            } else if word == "export" {
+                let j: u64 = skip_js_trivia(source, i)
+                if j < n {
+                    let next: u8 = source.byte(j)
+                    let looks_like_reexport: bool = next == '*' || next == '{' || source[j..].starts_with("type ")
+                    if looks_like_reexport {
+                        let found = find_from_specifier(source, j)
+                        if found is .Some(pair) {
+                            let (spec, end): (str, u64) = pair
+                            out.push(make_import(spec, [], line_at(source, start)))
+                            i = end
+                        }
+                    }
+                }
+            } else if word == "require" {
+                let j: u64 = skip_js_trivia(source, i)
+                if j < n && source.byte(j) == '(' {
+                    let k: u64 = skip_js_trivia(source, j + 1)
+                    if k < n && (source.byte(k) == '\'' || source.byte(k) == '"' || source.byte(k) == '`') {
+                        let parsed = read_quoted(source, k)
+                        if parsed is .Some(pair) {
+                            let (spec, end): (str, u64) = pair
+                            out.push(make_import(spec, [], line_at(source, start)))
+                            i = end
+                        }
+                    }
+                }
+            }
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn skip_line_comment(source: str, from: u64) -> u64 {
+    let i: u64 = from
+    while i < source.len() && source.byte(i) != '\n' { i += 1 }
+    i
+}
+
+priv fn skip_block_comment(source: str, from: u64) -> u64 {
+    let i: u64 = from
+    while i + 1 < source.len() {
+        if source.byte(i) == '*' && source.byte(i + 1) == '/' { return i + 2 }
+        i += 1
+    }
+    source.len()
+}
+
+priv fn skip_quoted(source: str, start: u64) -> u64 {
+    let quote: u8 = source.byte(start)
+    let i: u64 = start + 1
+    while i < source.len() {
+        let c: u8 = source.byte(i)
+        if c == '\\' && i + 1 < source.len() {
+            i += 2
+        } else if c == quote {
+            return i + 1
+        } else {
+            i += 1
+        }
+    }
+    source.len()
+}
+
+priv fn read_quoted(source: str, start: u64) -> Option<(str, u64)> {
+    if start >= source.len() { return .None }
+    let quote: u8 = source.byte(start)
+    if quote != '\'' && quote != '"' && quote != '`' { return .None }
+    let i: u64 = start + 1
+    while i < source.len() {
+        let c: u8 = source.byte(i)
+        if c == '\\' && i + 1 < source.len() {
+            i += 2
+        } else if c == quote {
+            let spec: str = source[start + 1..i].clone()
+            return .Some((spec, i + 1))
+        } else if quote == '`' && c == '$' && i + 1 < source.len() && source.byte(i + 1) == '{' {
+            return .None
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn skip_js_trivia(source: str, from: u64) -> u64 {
+    let i: u64 = from
+    while i < source.len() {
+        let c: u8 = source.byte(i)
+        if is_ws(c) {
+            i += 1
+        } else if c == '/' && i + 1 < source.len() && source.byte(i + 1) == '/' {
+            i = skip_line_comment(source, i + 2)
+        } else if c == '/' && i + 1 < source.len() && source.byte(i + 1) == '*' {
+            i = skip_block_comment(source, i + 2)
+        } else {
+            return i
+        }
+    }
+    i
+}
+
+priv fn find_from_specifier(source: str, from: u64) -> Option<(str, u64)> {
+    let n: u64 = source.len()
+    let k: u64 = from
+    while k < n {
+        let c: u8 = source.byte(k)
+        if c == '/' && k + 1 < n && source.byte(k + 1) == '/' {
+            k = skip_line_comment(source, k + 2)
+        } else if c == '/' && k + 1 < n && source.byte(k + 1) == '*' {
+            k = skip_block_comment(source, k + 2)
+        } else if c == '\'' || c == '"' || c == '`' {
+            k = skip_quoted(source, k)
+        } else if c == ';' {
+            return .None
+        } else if is_ident_start(c) {
+            let start: u64 = k
+            while k < n && is_ident_char(source.byte(k)) { k += 1 }
+            let word: view str = source[start..k]
+            if word == "from" {
+                let next: u64 = skip_js_trivia(source, k)
+                if next < n && (source.byte(next) == '\'' || source.byte(next) == '"' || source.byte(next) == '`') {
+                    return read_quoted(source, next)
+                }
+                return .None
+            }
+            if word == "import" || word == "export" {
+                return .None
+            }
+        } else {
+            k += 1
+        }
+    }
+    .None
+}
+
+priv fn strip_hash_comment(line: str) -> str {
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        let c: u8 = line.byte(i)
+        if quote != 0 {
+            if c == '\\' && i + 1 < line.len() {
+                i += 2
+                continue
+            }
+            if c == quote { quote = 0 }
+        } else if c == '\'' || c == '"' {
+            quote = c
+        } else if c == '#' {
+            return line[0..i].clone()
+        }
+        i += 1
+    }
+    line.clone()
+}
+
+priv fn strip_slashes(line: str) -> str {
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        let c: u8 = line.byte(i)
+        if quote != 0 {
+            if c == '\\' && i + 1 < line.len() {
+                i += 2
+                continue
+            }
+            if c == quote { quote = 0 }
+        } else if c == '"' || c == '`' {
+            quote = c
+        } else if c == '/' && i + 1 < line.len() && line.byte(i + 1) == '/' {
+            return line[0..i].clone()
+        }
+        i += 1
+    }
+    line.clone()
+}
+
+priv fn python_name_list(text: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let cleaned: str = text.replace("(", "").replace(")", "").trim()
+    for raw in cleaned.split(",") {
+        let part: str = raw.trim()
+        if part.len() == 0 || part == "*" { continue }
+        let stop: u64 = python_word_end(part)
+        let name: str = part[0..stop].trim()
+        if name.len() > 0 { names.push(name.clone()) }
+    }
+    names
+}
+
+priv fn python_word_end(text: str) -> u64 {
+    let i: u64 = 0
+    while i < text.len() && !is_ws(text.byte(i)) { i += 1 }
+    i
+}
+
+priv fn scan_python_imports(source: str) -> Vec<ScannedImport> {
+    let out: Vec<ScannedImport> = []
+    let lines = source.lines()
+    for idx in 0..lines.len() {
+        let line: str = strip_hash_comment(lines[idx]).trim()
+        if line.len() == 0 { continue }
+        if line.starts_with("from ") {
+            let rest: str = line[5..].trim()
+            let marker: str = " import "
+            let pos: u64 = rest.find(marker) ?? rest.len()
+            if pos < rest.len() {
+                let module: str = rest[0..pos].trim()
+                let names: Vec<str> = python_name_list(rest[pos + marker.len()..])
+                out.push(make_import(module, names, idx + 1))
+            }
+        } else if line.starts_with("import ") {
+            let rest: str = line[7..].trim()
+            for raw in rest.split(",") {
+                let part: str = raw.trim()
+                if part.len() == 0 { continue }
+                let stop: u64 = python_word_end(part)
+                let module: str = part[0..stop].trim()
+                if module.len() > 0 { out.push(make_import(module, [], idx + 1)) }
+            }
+        }
+    }
+    out
+}
+
+priv fn extract_quoted_on_line(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < line.len() {
+        let c: u8 = line.byte(i)
+        if c == '"' || c == '`' {
+            let parsed = read_quoted(line, i)
+            if parsed is .Some(pair) {
+                let (spec, end): (str, u64) = pair
+                out.push(spec)
+                i = end
+            } else {
+                i += 1
+            }
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn scan_go_imports(source: str) -> Vec<ScannedImport> {
+    let out: Vec<ScannedImport> = []
+    let lines = source.lines()
+    let in_block: bool = false
+    for idx in 0..lines.len() {
+        let code: str = strip_slashes(lines[idx]).trim()
+        if code.len() == 0 { continue }
+        if in_block {
+            if code.starts_with(")") {
+                in_block = false
+            } else {
+                for spec in extract_quoted_on_line(code) {
+                    out.push(make_import(spec, [], idx + 1))
+                }
+            }
+        } else if code.starts_with("import (") || code.starts_with("import(") {
+            in_block = true
+        } else if code.starts_with("import ") || code.starts_with("import\t") {
+            for spec in extract_quoted_on_line(code) {
+                out.push(make_import(spec, [], idx + 1))
+            }
+        }
+    }
+    out
+}
+
+priv fn scan_rust_imports(source: str) -> Vec<ScannedImport> {
+    let out: Vec<ScannedImport> = []
+    let lines = source.lines()
+    for idx in 0..lines.len() {
+        let line: str = strip_slashes(lines[idx])
+        let n: u64 = line.len()
+        let i: u64 = 0
+        while i < n {
+            let c: u8 = line.byte(i)
+            if c == '"' {
+                i = skip_quoted(line, i)
+            } else if is_ident_start(c) {
+                let start: u64 = i
+                while i < n && is_ident_char(line.byte(i)) { i += 1 }
+                let word: str = line[start..i].clone()
+                let k: u64 = i
+                while k < n && is_ws(line.byte(k)) { k += 1 }
+                if k + 1 < n && line.byte(k) == ':' && line.byte(k + 1) == ':' {
+                    out.push(make_import(word, [], idx + 1))
+                    i = k + 2
+                } else if word == "extern" {
+                    let m: u64 = k
+                    while m < n && is_ws(line.byte(m)) { m += 1 }
+                    if m + 5 <= n && line[m..m + 5] == "crate" {
+                        let q: u64 = m + 5
+                        while q < n && is_ws(line.byte(q)) { q += 1 }
+                        if q < n && is_ident_start(line.byte(q)) {
+                            let cstart: u64 = q
+                            while q < n && is_ident_char(line.byte(q)) { q += 1 }
+                            out.push(make_import(line[cstart..q].clone(), [], idx + 1))
+                            i = q
+                        }
+                    }
+                }
+            } else {
+                i += 1
+            }
+        }
+    }
+    out
+}
+
+priv fn scan_c_imports(source: str) -> Vec<ScannedImport> {
+    let out: Vec<ScannedImport> = []
+    let lines = source.lines()
+    for idx in 0..lines.len() {
+        let code: str = lines[idx].trim()
+        if !code.starts_with("#") { continue }
+        let rest: str = code[1..].trim()
+        if !rest.starts_with("include") { continue }
+        let after: str = rest[7..].trim()
+        if after.len() < 2 { continue }
+        let open: u8 = after.byte(0)
+        let close: str = if open == '<' { ">" } else if open == '"' { "\"" } else { continue }
+        let end_rel: u64 = after[1..].find(close) ?? std.u64.MAX
+        if end_rel != std.u64.MAX {
+            let end: u64 = end_rel + 1
+            if end > 1 {
+                out.push(make_import(after[1..end].clone(), [], idx + 1))
+            }
+        }
+    }
+    out
+}
+
+priv fn scan_dart_imports(source: str) -> Vec<ScannedImport> {
+    let out: Vec<ScannedImport> = []
+    let lines = source.lines()
+    for idx in 0..lines.len() {
+        let code: str = lines[idx].trim()
+        let rest: str = if code.starts_with("import ") {
+            code[7..].trim()
+        } else if code.starts_with("export ") {
+            code[7..].trim()
+        } else if code.starts_with("part ") {
+            code[5..].trim()
+        } else {
+            continue
+        }
+        if rest.len() == 0 { continue }
+        let quote: u8 = rest.byte(0)
+        if quote != '\'' && quote != '"' { continue }
+        let close: str = if quote == '\'' { "'" } else { "\"" }
+        let end_rel: u64 = rest[1..].find(close) ?? std.u64.MAX
+        if end_rel != std.u64.MAX {
+            let end: u64 = end_rel + 1
+            let spec: str = rest[1..end].clone()
+            out.push(make_import(spec, [], idx + 1))
+        }
+    }
+    out
+}

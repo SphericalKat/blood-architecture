@@ -1,0 +1,107 @@
+namespace layered_architecture
+
+pub fn format_check_result(result: CheckResult) -> str {
+    let out: str = ""
+    if result.ok {
+        out.push("PASS ${result.config_path}\n")
+        out.push("Layers (low -> high): ${join_strings(result.layers, " < ")}\n")
+        out.push("Packages: ${result.packages.len()}; source files: ${result.files_scanned}; cross-package edges: ${result.edges.len()}\n")
+        let same_count: u64 = 0
+        for edge in result.edges {
+            if edge.direction == "same" { same_count += 1 }
+        }
+        if same_count > 0 {
+            out.push("Same-layer dependencies (${same_count}):\n")
+            for edge in result.edges {
+                if edge.direction == "same" {
+                    out.push("  ${edge.from} [${edge.from_layer}] -> ${edge.to} [${edge.to_layer}] (${edge.sites.len()} import${if edge.sites.len() == 1 { "" } else { "s" }})\n")
+                }
+            }
+        }
+        for note in result.notes {
+            out.push("Note: ${note}\n")
+        }
+        return out
+    }
+
+    out.push("FAIL ${result.config_path}\n")
+    for violation in result.violations {
+        out.push("- [${violation.rule}] ${violation.message}\n")
+    }
+    for note in result.notes {
+        out.push("Note: ${note}\n")
+    }
+    out
+}
+
+pub fn format_graph(result: CheckResult, format: str) -> str {
+    if !result.has_config { return format_check_result(result) }
+    if format == "mermaid" { return format_mermaid(result) }
+
+    let out: str = ""
+    out.push("Project: ${result.root}\n")
+    out.push("Layers (low -> high): ${join_strings(result.layers, " < ")}\n")
+    out.push("Packages:\n")
+    for pkg in result.packages {
+        out.push("  ${pkg.name} [${pkg.layer}] paths=${join_strings(pkg.paths, ", ")} files=${pkg.files}\n")
+    }
+    out.push("Dependencies:\n")
+    if result.edges.len() == 0 {
+        out.push("  (none)\n")
+    } else {
+        for edge in result.edges {
+            let sites: str = ""
+            let shown: u64 = 0
+            for site in edge.sites {
+                if shown >= 3 { break }
+                if shown > 0 { sites.push(", ") }
+                sites.push(site.file)
+                if site.line > 0 { sites.push(":${site.line}") }
+                shown += 1
+            }
+            if edge.sites.len() > 3 { sites.push(", +${edge.sites.len() - 3} more") }
+            out.push("  ${edge.from} [${edge.from_layer}] -> ${edge.to} [${edge.to_layer}] (${edge.direction}, ${edge.sites.len()} import${if edge.sites.len() == 1 { "" } else { "s" }}: ${sites})\n")
+        }
+    }
+    if !result.ok {
+        out.push("Violations:\n")
+        for violation in result.violations {
+            out.push("  - [${violation.rule}] ${violation.message}\n")
+        }
+    }
+    out
+}
+
+priv fn mermaid_safe(value: str) -> str {
+    value.replace("\"", "'")
+}
+
+priv fn format_mermaid(result: CheckResult) -> str {
+    let out: str = "flowchart BT\n"
+    for layer_idx in 0..result.layers.len() {
+        let layer_name: str = result.layers[layer_idx]
+        out.push("  subgraph L${layer_idx}[\"${mermaid_safe(layer_name)}\"]\n")
+        for pkg_idx in 0..result.packages.len() {
+            let pkg = result.packages[pkg_idx]
+            if pkg.layer == layer_name {
+                out.push("    pkg_${pkg_idx}[\"${mermaid_safe(pkg.name)}<br/>${mermaid_safe(join_strings(pkg.paths, ", "))}\"]\n")
+            }
+        }
+        out.push("  end\n")
+    }
+    for edge_idx in 0..result.edges.len() {
+        let edge = result.edges[edge_idx]
+        let from_idx: u64 = package_name_index(result.packages, edge.from)
+        let to_idx: u64 = package_name_index(result.packages, edge.to)
+        let arrow: str = if edge.direction == "up" { "-.->" } else { "-->" }
+        out.push("  pkg_${from_idx} ${arrow}|\"${edge.sites.len()} import${if edge.sites.len() == 1 { "" } else { "s" }} (${edge.direction})\"| pkg_${to_idx}\n")
+    }
+    out
+}
+
+priv fn package_name_index(packages: Vec<PackageSummary>, name: str) -> u64 {
+    for i in 0..packages.len() {
+        if packages[i].name == name { return i }
+    }
+    0
+}

@@ -1,0 +1,214 @@
+namespace layered_architecture
+
+priv fn load_config(root: str) -> LoadResult needs { std.sys.Fs } {
+    let path: str = std.path.join(root, CONFIG_FILE)
+    let text: Option<str> = read_text_opt(path)
+    let raw: str = match text {
+        .Some(value) => value,
+        .None => return LoadResult { config: .None, errors: ["${CONFIG_FILE} could not be read."] },
+    }
+    let parsed: std.json.Value = try {
+        std.json.decode<std.json.Value>(raw)?
+    } catch {
+        std.json.Bad { .. } => {
+            return LoadResult { config: .None, errors: ["${CONFIG_FILE} is not valid JSON."] }
+        },
+    }
+    parse_config_value(root, parsed)
+}
+
+priv fn parse_config_value(root: str, parsed: std.json.Value) -> LoadResult needs { std.sys.Fs } {
+    let errors: Vec<str> = []
+    let layers: Vec<str> = []
+    let packages: Vec<PackageConfig> = []
+    let ignore: Vec<str> = []
+
+    let layers_val: std.json.Value = parsed.get("layers") ?? .Null
+    match layers_val {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = items.get(i)
+                match item {
+                    .Str { value } => {
+                        let layer: str = value.clone()
+                        if layer.trim().len() == 0 {
+                            errors.push("\"layers\" contains an empty layer name.")
+                        } else if contains_str(layers, layer) {
+                            errors.push("\"layers\" contains duplicate layer names.")
+                        } else {
+                            layers.push(layer)
+                        }
+                    },
+                    _ => errors.push("\"layers\" must contain only strings."),
+                }
+            }
+        },
+        _ => errors.push("\"layers\" must be a non-empty array of layer names ordered from lowest to highest."),
+    }
+    if layers.len() == 0 && errors.len() == 0 {
+        errors.push("\"layers\" must be a non-empty array of layer names ordered from lowest to highest.")
+    }
+
+    let packages_val: std.json.Value = parsed.get("packages") ?? .Null
+    match packages_val {
+        .Object { keys, values } => {
+            if keys.len() == 0 {
+                errors.push("\"packages\" must be a non-empty object keyed by package name.")
+            }
+            let count: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..count {
+                let name: str = keys.get(i).clone()
+                let value = values.get(i)
+                match value {
+                    .Object { .. } => {
+                        let layer_val: std.json.Value = value.get("layer") ?? .Null
+                        let layer: str = match layer_val {
+                            .Str { value: layer_text } => layer_text.clone(),
+                            _ => "",
+                        }
+                        if layer.len() == 0 || !contains_str(layers, layer) {
+                            let allowed: str = join_strings(layers, ", ")
+                            errors.push("Package \"${name}\" has layer \"${layer}\"; expected one of: ${allowed}.".clone())
+                        }
+
+                        let paths: Vec<str> = []
+                        let paths_val: std.json.Value = value.get("paths") ?? .Null
+                        match paths_val {
+                            .List { items } => {
+                                for j in 0..items.len() {
+                                    let item = items.get(j)
+                                    match item {
+                                        .Str { value: raw_path } => {
+                                            match normalize_rel(raw_path) {
+                                                .Some(normalized) => {
+                                                    if !path_exists(join_root(root, normalized)) {
+                                                        errors.push("Package \"${name}\" path \"${normalized}\" does not exist.".clone())
+                                                    }
+                                                    if !contains_str(paths, normalized) {
+                                                        paths.push(normalized)
+                                                    }
+                                                },
+                                                .None => errors.push("Package \"${name}\" path \"${raw_path}\" must be relative to the project root and stay inside it.".clone()),
+                                            }
+                                        },
+                                        _ => errors.push("Package \"${name}\" paths must be strings.".clone()),
+                                    }
+                                }
+                            },
+                            .Null => {},
+                            _ => errors.push("Package \"${name}\" must have a non-empty \"paths\" array of relative directories or files.".clone()),
+                        }
+
+                        if paths.len() == 0 {
+                            let path_val: std.json.Value = value.get("path") ?? .Null
+                            match path_val {
+                                .Str { value: raw_path } => {
+                                    match normalize_rel(raw_path) {
+                                        .Some(normalized) => {
+                                            if !path_exists(join_root(root, normalized)) {
+                                                errors.push("Package \"${name}\" path \"${normalized}\" does not exist.".clone())
+                                            }
+                                            paths.push(normalized)
+                                        },
+                                        .None => errors.push("Package \"${name}\" path \"${raw_path}\" must be relative to the project root and stay inside it.".clone()),
+                                    }
+                                },
+                                _ => {},
+                            }
+                        }
+                        if paths.len() == 0 {
+                            errors.push("Package \"${name}\" must have a non-empty \"paths\" array of relative directories or files.".clone())
+                        }
+
+                        if layer.len() > 0 && paths.len() > 0 {
+                            packages.push(PackageConfig { name, paths, layer })
+                        }
+                    },
+                    _ => errors.push("Package \"${name}\" must be an object with \"paths\" and \"layer\".".clone()),
+                }
+            }
+        },
+        _ => errors.push("\"packages\" must be a non-empty object keyed by package name."),
+    }
+
+    for i in 0..packages.len() {
+        for j in i + 1..packages.len() {
+            for path in packages[i].paths {
+                if contains_str(packages[j].paths, path) {
+                    errors.push("Path \"${path}\" is assigned to both \"${packages[i].name}\" and \"${packages[j].name}\".".clone())
+                }
+            }
+        }
+    }
+
+    let ignore_val: std.json.Value = parsed.get("ignore") ?? .Null
+    match ignore_val {
+        .Null => {},
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = items.get(i)
+                match item {
+                    .Str { value } => {
+                        match normalize_glob(value) {
+                            .Some(pattern) => ignore.push(pattern),
+                            .None => errors.push("Ignore pattern \"${value}\" must be a relative glob inside the project.".clone()),
+                        }
+                    },
+                    _ => errors.push("\"ignore\" must be an array of relative glob patterns."),
+                }
+            }
+        },
+        _ => errors.push("\"ignore\" must be an array of relative glob patterns."),
+    }
+
+    if errors.len() > 0 {
+        LoadResult { config: .None, errors }
+    } else {
+        LoadResult { config: .Some(Config { layers, packages, ignore }), errors }
+    }
+}
+
+priv fn config_to_value(config: Config) -> std.json.Value {
+    let layers_buf = std.buf.new<std.json.Value>()
+    for layer in config.layers {
+        layers_buf.push(.Str(layer.clone()))
+    }
+    let packages_obj = std.json.object()
+    for pkg in config.packages {
+        let paths_buf = std.buf.new<std.json.Value>()
+        for path in pkg.paths {
+            paths_buf.push(.Str(path.clone()))
+        }
+        let pkg_obj = std.json.object()
+        pkg_obj.push("paths", .List { items: paths_buf })
+        pkg_obj.push("layer", .Str(pkg.layer.clone()))
+        packages_obj.push(pkg.name.clone(), pkg_obj.finish())
+    }
+    let root_obj = std.json.object()
+    root_obj.push("layers", .List { items: layers_buf })
+    root_obj.push("packages", packages_obj.finish())
+    if config.ignore.len() > 0 {
+        let ignore_buf = std.buf.new<std.json.Value>()
+        for pattern in config.ignore {
+            ignore_buf.push(.Str(pattern.clone()))
+        }
+        root_obj.push("ignore", .List { items: ignore_buf })
+    }
+    root_obj.finish()
+}
+
+priv fn write_config(path: str, config: Config) -> bool needs { std.sys.Fs } {
+    let compact: str = std.json.encode(config_to_value(config))
+    let pretty: str = try {
+        std.json.format_pretty(compact)?
+    } catch {
+        std.json.Bad { .. } => compact.clone(),
+    }
+    let text: str = "${pretty}\n"
+    try {
+        std.sys.Fs.write(path, std.bytes.of_str(text))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}

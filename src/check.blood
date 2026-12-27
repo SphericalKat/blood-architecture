@@ -1,0 +1,544 @@
+namespace layered_architecture
+
+priv fn walk_files(root: str, prefix: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let dir: str = if prefix.len() == 0 { root.clone() } else { std.path.join(root, prefix) }
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) ?? []
+    for entry in entries {
+        let name: str = entry.name.clone()
+        if default_ignored_name(name) { continue }
+        let rel: str = if prefix.len() == 0 { name.clone() } else { "${prefix}/${name}" }
+        if entry.kind is std.sys.FileKind.Dir {
+            walk_files(root, rel, mut out)
+        } else if entry.kind is std.sys.FileKind.File {
+            out.push(rel)
+        }
+    }
+}
+
+priv fn discover_files(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    walk_files(root, "", mut files)
+    files.sort()
+    files
+}
+
+priv fn package_index(config: Config, name: str) -> Option<u64> {
+    for i in 0..config.packages.len() {
+        if config.packages[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn add_edge(mut edges: Vec<Edge>, from: str, to: str, file: str, line: u64, spec: str) {
+    for i in 0..edges.len() {
+        if edges[i].from == from && edges[i].to == to {
+            edges[i].sites.push(ImportSite { file: file.clone(), line, spec: spec.clone() })
+            return
+        }
+    }
+    let sites: Vec<ImportSite> = []
+    sites.push(ImportSite { file: file.clone(), line, spec: spec.clone() })
+    edges.push(Edge {
+        from: from.clone(),
+        to: to.clone(),
+        sites,
+        from_layer: "",
+        to_layer: "",
+        direction: "",
+    })
+}
+
+priv fn analyze(root: str, config: Config, skip_rules: bool) -> CheckResult needs { std.sys.Fs } {
+    let files: Vec<str> = discover_files(root)
+    let source_files: Vec<str> = []
+    for file in files {
+        if is_source_path(file) && !is_ignored(file, config.ignore) {
+            source_files.push(file.clone())
+        }
+    }
+
+    let packages: Vec<PackageSummary> = []
+    for pkg in config.packages {
+        packages.push(PackageSummary {
+            name: pkg.name.clone(),
+            layer: pkg.layer.clone(),
+            paths: pkg.paths.clone(),
+            files: 0,
+        })
+    }
+
+    let violations: Vec<Violation> = []
+    let notes: Vec<str> = []
+
+    for file in source_files {
+        match owner_for_path(file, config) {
+            .Some(owner) => {
+                for i in 0..packages.len() {
+                    if packages[i].name == owner {
+                        packages[i].files += 1
+                        break
+                    }
+                }
+            },
+            .None => {
+                violations.push(Violation {
+                    rule: "unassigned-file",
+                    message: "Source file \"${file}\" is not inside any package path. Add it to a package or list an explicit ignore pattern.".clone(),
+                })
+            },
+        }
+    }
+
+    let ctx: ResolveContext = build_resolve_context(root, files, config)
+    let edges: Vec<Edge> = []
+
+    for file in source_files {
+        let owner_opt: Option<str> = owner_for_path(file, config)
+        if owner_opt is .None { continue }
+        let from_pkg: str = owner_opt ?? ""
+        let abs: str = std.path.join(root, file)
+        let source_opt: Option<str> = read_text_opt(abs)
+        if source_opt is .None { continue }
+        let source: str = source_opt ?? ""
+        let ext: str = extension_lower(file)
+        let imports: Vec<ScannedImport> = scan_imports(source, ext)
+        for item in imports {
+            let target: Option<str> = resolve_import_target(item, file, abs, ext, ctx, config)
+            if target is .Some(to) {
+                if to != from_pkg {
+                    add_edge(mut edges, from_pkg, to, file, item.line, item.spec)
+                }
+            }
+        }
+    }
+
+    for i in 0..edges.len() {
+        match package_index(config, edges[i].from) {
+            .Some(index) => edges[i].from_layer = config.packages[index].layer.clone(),
+            .None => {},
+        }
+        match package_index(config, edges[i].to) {
+            .Some(index) => edges[i].to_layer = config.packages[index].layer.clone(),
+            .None => {},
+        }
+        let from_idx: Option<u64> = layer_index(config.layers, edges[i].from_layer)
+        let to_idx: Option<u64> = layer_index(config.layers, edges[i].to_layer)
+        if from_idx is .Some(a) && to_idx is .Some(b) {
+            edges[i].direction = if b < a { "down" } else if b == a { "same" } else { "up" }
+        }
+    }
+
+    if !skip_rules {
+        let all_same: bool = edges.len() > 0
+        let same_layer_names: Vec<str> = []
+        for edge in edges {
+            if edge.direction == "up" {
+                let sites_text: str = ""
+                let shown: u64 = 0
+                for site in edge.sites {
+                    if shown >= 6 { break }
+                    if shown > 0 { sites_text.push("; ") }
+                    sites_text.push(site.file)
+                    if site.line > 0 { sites_text.push(":${site.line}") }
+                    sites_text.push(" -> ${site.spec}")
+                    shown += 1
+                }
+                if edge.sites.len() > 6 { sites_text.push("; +${edge.sites.len() - 6} more") }
+                violations.push(Violation {
+                    rule: "layer-inversion",
+                    message: "Layer inversion: ${edge.from} (layer \"${edge.from_layer}\") imports ${edge.to} (layer \"${edge.to_layer}\"). Higher layers may only import lower or same layers. Imports: ${sites_text}".clone(),
+                })
+            }
+            if edge.direction != "same" {
+                all_same = false
+            } else if !contains_str(same_layer_names, edge.from_layer) {
+                same_layer_names.push(edge.from_layer.clone())
+            }
+        }
+
+        let reach: Vec<Vec<u8>> = []
+        for _ in 0..config.packages.len() {
+            let row: Vec<u8> = []
+            for _ in 0..config.packages.len() { row.push(0) }
+            reach.push(row)
+        }
+        for edge in edges {
+            match package_index(config, edge.from) {
+                .Some(a) => {
+                    match package_index(config, edge.to) {
+                        .Some(b) => { reach[a][b] = 1 }
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        }
+        let count: u64 = config.packages.len()
+        for k in 0..count {
+            for i in 0..count {
+                if reach[i][k] == 0 { continue }
+                for j in 0..count {
+                    if reach[k][j] == 1 { reach[i][j] = 1 }
+                }
+            }
+        }
+        let visited: Vec<u8> = []
+        for _ in 0..count { visited.push(0) }
+        for i in 0..count {
+            if visited[i] == 1 { continue }
+            let group: Vec<str> = []
+            for j in 0..count {
+                if reach[i][j] == 1 && reach[j][i] == 1 {
+                    group.push(config.packages[j].name.clone())
+                    visited[j] = 1
+                }
+            }
+            if group.len() > 1 {
+                let names: str = join_strings(group, ", ")
+                violations.push(Violation {
+                    rule: "dependency-cycle",
+                    message: "Dependency cycle: ${names}. Packages in the cycle import each other. Break the cycle by inverting a dependency through an interface or merging the packages.".clone(),
+                })
+            }
+        }
+
+        if all_same {
+            let layer_names: str = join_strings(same_layer_names, ", ")
+            violations.push(Violation {
+                rule: "flat-dependencies",
+                message: "Every cross-package dependency stays inside the same layer (${layer_names}). Assign layers so dependencies point downward; do not put the whole connected graph in one layer.".clone(),
+            })
+        }
+
+        let empty_layers: Vec<str> = []
+        for layer in config.layers {
+            let used: bool = false
+            for pkg in config.packages {
+                if pkg.layer == layer { used = true }
+            }
+            if !used { empty_layers.push(layer.clone()) }
+        }
+        if empty_layers.len() > 0 {
+            notes.push("Layers with no packages: ${join_strings(empty_layers, ", ")}.".clone())
+        }
+    }
+
+    CheckResult {
+        ok: violations.len() == 0,
+        root: root.clone(),
+        config_path: std.path.join(root, CONFIG_FILE),
+        has_config: true,
+        layers: config.layers.clone(),
+        packages,
+        edges,
+        violations,
+        notes,
+        files_scanned: source_files.len(),
+    }
+}
+
+pub fn check_project(root_input: str) -> CheckResult needs { std.sys.Fs } {
+    let root: str = std.path.resolve(root_input) ?? std.path.normalize(root_input)
+    let config_path: str = std.path.join(root, CONFIG_FILE)
+    if !path_exists(config_path) {
+        let violations: Vec<Violation> = []
+        violations.push(Violation {
+            rule: "missing-config",
+            message: "${CONFIG_FILE} is missing. Run \"architecture init\" to generate the package graph, then review the layers with \"architecture graph\".".clone(),
+        })
+        return CheckResult {
+            ok: false,
+            root,
+            config_path,
+            has_config: false,
+            layers: [],
+            packages: [],
+            edges: [],
+            violations,
+            notes: [],
+            files_scanned: 0,
+        }
+    }
+    let loaded: LoadResult = load_config(root)
+    match loaded.config {
+        .Some(config) => analyze(root, config, false),
+        .None => {
+            let violations: Vec<Violation> = []
+            for error in loaded.errors {
+                violations.push(Violation { rule: "invalid-config", message: error.clone() })
+            }
+            CheckResult {
+                ok: false,
+                root,
+                config_path,
+                has_config: false,
+                layers: [],
+                packages: [],
+                edges: [],
+                violations,
+                notes: [],
+                files_scanned: 0,
+            }
+        },
+    }
+}
+
+priv fn add_candidate(mut paths: Vec<str>, mut names: Vec<str>, path: str, preferred: str) {
+    if contains_str(paths, path) { return }
+    paths.push(path.clone())
+    names.push(preferred.clone())
+}
+
+priv fn sanitize_suffix(text: str) -> str {
+    let out: str = ""
+    for i in 0..text.len() {
+        let c: u8 = text.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' {
+            out.push(text[i..i + 1].clone())
+        } else {
+            out.push("-")
+        }
+    }
+    if out.len() == 0 { "root" } else { out }
+}
+
+priv fn discover_packages(root: str) -> Vec<DiscoveredPackage> needs { std.sys.Fs } {
+    let files: Vec<str> = discover_files(root)
+    let paths: Vec<str> = []
+    let names: Vec<str> = []
+    let root_name: str = std.path.file_name(root) ?? "root"
+
+    for file in files {
+        let base: str = basename_rel(file)
+        let dir: str = dirname_rel(file)
+        let fallback: str = if dir.len() == 0 { root_name.clone() } else { basename_rel(dir) }
+        let dir_path: str = if dir.len() == 0 { "." } else { dir }
+        if base == "package.json" {
+            let text: Option<str> = read_text_opt(std.path.join(root, file))
+            let preferred: str = if text is .Some(raw) {
+                let parsed: Option<std.json.Value> = try {
+                    .Some(std.json.decode<std.json.Value>(raw)?)
+                } catch {
+                    std.json.Bad { .. } => .None,
+                }
+                if parsed is .Some(value) {
+                    let name_val: std.json.Value = value.get("name") ?? .Null
+                    if name_val is .Str { value: n } { n.clone() } else { fallback.clone() }
+                } else {
+                    fallback.clone()
+                }
+            } else {
+                fallback.clone()
+            }
+            add_candidate(mut paths, mut names, dir_path, preferred)
+        } else if base == "pyproject.toml" {
+            let text: str = read_text_opt(std.path.join(root, file)) ?? ""
+            let preferred: str = pyproject_name(text) ?? fallback.clone()
+            add_candidate(mut paths, mut names, dir_path, preferred)
+        } else if base == "Cargo.toml" {
+            let text: str = read_text_opt(std.path.join(root, file)) ?? ""
+            let maybe_name: Option<str> = toml_package_name(text)
+            if maybe_name is .Some(name) {
+                add_candidate(mut paths, mut names, dir_path, name)
+            }
+        } else if base == "pubspec.yaml" {
+            let text: str = read_text_opt(std.path.join(root, file)) ?? ""
+            let maybe_name: Option<str> = pubspec_name(text)
+            if maybe_name is .Some(name) {
+                add_candidate(mut paths, mut names, dir_path, name)
+            }
+        }
+    }
+
+    for file in files {
+        if extension_lower(file) != "go" { continue }
+        let dir: str = dirname_rel(file)
+        let fallback: str = if dir.len() == 0 { root_name.clone() } else { basename_rel(dir) }
+        let dir_path: str = if dir.len() == 0 { "." } else { dir }
+        if contains_str(paths, dir_path) { continue }
+        let text: str = read_text_opt(std.path.join(root, file)) ?? ""
+        let preferred: str = go_package_name(text) ?? fallback
+        add_candidate(mut paths, mut names, dir_path, preferred)
+    }
+
+    if paths.len() == 0 {
+        let preferred: str = root_name.clone()
+        add_candidate(mut paths, mut names, ".", preferred)
+    }
+
+    let discovered: Vec<DiscoveredPackage> = []
+    let used: Vec<str> = []
+    let pass_count: u64 = 2
+    for pass in 0..pass_count {
+        for i in 0..paths.len() {
+            let is_root: bool = paths[i] == "."
+            if (pass == 0 && !is_root) || (pass == 1 && is_root) { continue }
+            let mut_name: str = names[i].clone()
+            if contains_str(used, mut_name) {
+                let suffix: str = sanitize_suffix(paths[i])
+                mut_name = "${names[i]}-${suffix}"
+                let n: u64 = 2
+                while contains_str(used, mut_name) {
+                    mut_name = "${names[i]}-${suffix}-${n}"
+                    n += 1
+                }
+            }
+            used.push(mut_name.clone())
+            discovered.push(DiscoveredPackage { name: mut_name, path: paths[i].clone() })
+        }
+    }
+    discovered
+}
+
+priv fn pyproject_name(text: str) -> Option<str> {
+    for line in text.lines() {
+        let trimmed: str = line.trim()
+        if trimmed.starts_with("name") {
+            let eq: u64 = trimmed.find("=") ?? std.u64.MAX
+            if eq != std.u64.MAX {
+                let value: str = trimmed[eq + 1..].trim()
+                return first_quoted_value(value)
+            }
+        }
+    }
+    .None
+}
+
+priv fn go_package_name(text: str) -> Option<str> {
+    for line in text.lines() {
+        let trimmed: str = line.trim()
+        if trimmed.starts_with("package ") {
+            let name: str = trimmed[8..].trim()
+            if name.len() > 0 { return .Some(name.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn assign_layers(discovered: Vec<DiscoveredPackage>, edges: Vec<Edge>) -> AssignedLayers {
+    let n: u64 = discovered.len()
+    let reach: Vec<Vec<u8>> = []
+    for _ in 0..n {
+        let row: Vec<u8> = []
+        for _ in 0..n { row.push(0) }
+        reach.push(row)
+    }
+    for edge in edges {
+        let a: Option<u64> = discovered_index(discovered, edge.from)
+        let b: Option<u64> = discovered_index(discovered, edge.to)
+        if a is .Some(from_idx) && b is .Some(to_idx) {
+            reach[from_idx][to_idx] = 1
+        }
+    }
+    for k in 0..n {
+        for i in 0..n {
+            if reach[i][k] == 0 { continue }
+            for j in 0..n {
+                if reach[k][j] == 1 { reach[i][j] = 1 }
+            }
+        }
+    }
+    let comp: Vec<u64> = []
+    for _ in 0..n { comp.push(std.u64.MAX) }
+    let mut_comp: u64 = 0
+    for i in 0..n {
+        if comp[i] != std.u64.MAX { continue }
+        for j in 0..n {
+            if j == i || (reach[i][j] == 1 && reach[j][i] == 1) {
+                comp[j] = mut_comp
+            }
+        }
+        mut_comp += 1
+    }
+    let comp_count: u64 = mut_comp
+    let comp_adj: Vec<Vec<u8>> = []
+    for _ in 0..comp_count {
+        let row: Vec<u8> = []
+        for _ in 0..comp_count { row.push(0) }
+        comp_adj.push(row)
+    }
+    for edge in edges {
+        let a: Option<u64> = discovered_index(discovered, edge.from)
+        let b: Option<u64> = discovered_index(discovered, edge.to)
+        if a is .Some(from_idx) && b is .Some(to_idx) {
+            let ca: u64 = comp[from_idx]
+            let cb: u64 = comp[to_idx]
+            if ca != cb { comp_adj[ca][cb] = 1 }
+        }
+    }
+    let depth: Vec<u64> = []
+    for _ in 0..comp_count { depth.push(0) }
+    for _ in 0..comp_count {
+        for a in 0..comp_count {
+            for b in 0..comp_count {
+                if comp_adj[a][b] == 1 && depth[a] < depth[b] + 1 {
+                    depth[a] = depth[b] + 1
+                }
+            }
+        }
+    }
+    let max_depth: u64 = 0
+    for value in depth {
+        if value > max_depth { max_depth = value }
+    }
+    let layers: Vec<str> = []
+    if max_depth == 0 {
+        layers.push("app")
+    } else {
+        for i in 0..max_depth + 1 {
+            layers.push("layer-${i}".clone())
+        }
+    }
+    let packages: Vec<PackageConfig> = []
+    for i in 0..n {
+        let layer_name: str = layers[depth[comp[i]]].clone()
+        let package_paths: Vec<str> = []
+        package_paths.push(discovered[i].path.clone())
+        packages.push(PackageConfig {
+            name: discovered[i].name.clone(),
+            paths: package_paths,
+            layer: layer_name,
+        })
+    }
+    AssignedLayers { layers, packages }
+}
+
+priv fn discovered_index(discovered: Vec<DiscoveredPackage>, name: str) -> Option<u64> {
+    for i in 0..discovered.len() {
+        if discovered[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+pub fn init_project(root_input: str, force: bool) -> InitResult needs { std.sys.Fs } {
+    let root: str = std.path.resolve(root_input) ?? std.path.normalize(root_input)
+    let config_path: str = std.path.join(root, CONFIG_FILE)
+    if path_exists(config_path) && !force {
+        return InitResult {
+            ok: false,
+            message: "${config_path} already exists. Run \"architecture check\" or \"architecture graph\", or pass --force to regenerate it.".clone(),
+            check: .None,
+        }
+    }
+
+    let discovered: Vec<DiscoveredPackage> = discover_packages(root)
+    let draft_packages: Vec<PackageConfig> = []
+    for pkg in discovered {
+        let draft_paths: Vec<str> = []
+        draft_paths.push(pkg.path.clone())
+        draft_packages.push(PackageConfig { name: pkg.name.clone(), paths: draft_paths, layer: "draft" })
+    }
+    let draft_layers: Vec<str> = []
+    draft_layers.push("draft")
+    let draft: Config = Config { layers: draft_layers, packages: draft_packages, ignore: [] }
+    let provisional: CheckResult = analyze(root, draft, true)
+    let assigned: AssignedLayers = assign_layers(discovered, provisional.edges)
+    let config: Config = Config { layers: assigned.layers, packages: assigned.packages, ignore: [] }
+    let written: bool = write_config(config_path, config)
+    if !written {
+        return InitResult { ok: false, message: "Could not write ${config_path}.".clone(), check: .None }
+    }
+    let check: CheckResult = check_project(root)
+    let message: str = "Wrote ${config_path} with ${discovered.len()} package${if discovered.len() == 1 { "" } else { "s" }} and ${config.layers.len()} layer${if config.layers.len() == 1 { "" } else { "s" }}. Review the generated graph with \"architecture graph\" and rename the layers to match the intended architecture."
+    InitResult { ok: check.ok, message, check: .Some(check) }
+}

@@ -1,0 +1,101 @@
+namespace layered_architecture
+
+pub const CONFIG_FILE: str = "architecture.json"
+
+pub struct PackageConfig {
+    pub name: str
+    pub paths: Vec<str>
+    pub layer: str
+}
+
+pub struct Config {
+    pub layers: Vec<str>
+    pub packages: Vec<PackageConfig>
+    pub ignore: Vec<str>
+}
+
+pub struct PackageSummary {
+    pub name: str
+    pub layer: str
+    pub paths: Vec<str>
+    pub files: u64
+}
+
+pub struct ImportSite {
+    pub file: str
+    pub line: u64
+    pub spec: str
+}
+
+pub struct Edge {
+    pub from: str
+    pub to: str
+    pub sites: Vec<ImportSite>
+    pub from_layer: str
+    pub to_layer: str
+    pub direction: str
+}
+
+pub struct Violation {
+    pub rule: str
+    pub message: str
+}
+
+pub struct CheckResult {
+    pub ok: bool
+    pub root: str
+    pub config_path: str
+    pub has_config: bool
+    pub layers: Vec<str>
+    pub packages: Vec<PackageSummary>
+    pub edges: Vec<Edge>
+    pub violations: Vec<Violation>
+    pub notes: Vec<str>
+    pub files_scanned: u64
+}
+
+pub struct LoadResult {
+    pub config: Option<Config>
+    pub errors: Vec<str>
+}
+
+pub struct ScannedImport {
+    pub spec: str
+    pub names: Vec<str>
+    pub line: u64
+}
+
+pub struct InitResult {
+    pub ok: bool
+    pub message: str
+    pub check: Option<CheckResult>
+}
+
+pub struct DiscoveredPackage {
+    pub name: str
+    pub path: str
+}
+
+pub struct ManifestName {
+    pub name: str
+    pub owner: str
+}
+
+pub struct TsRule {
+    pub base: str
+    pub pattern: str
+    pub targets: Vec<str>
+}
+
+pub struct ResolveContext {
+    pub root: str
+    pub package_names: Vec<ManifestName>
+    pub ts_rules: Vec<TsRule>
+    pub cargo_crates: Vec<ManifestName>
+    pub dart_packages: Vec<ManifestName>
+}
+
+pub struct AssignedLayers {
+    pub layers: Vec<str>
+    pub packages: Vec<PackageConfig>
+}

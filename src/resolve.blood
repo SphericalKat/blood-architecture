@@ -1,0 +1,532 @@
+namespace layered_architecture
+
+priv fn parent_dir(path: str) -> str {
+    std.path.parent(path) ?? ""
+}
+
+priv fn dirname_rel(file: str) -> str {
+    let i: u64 = file.len()
+    while i > 0 {
+        i -= 1
+        if file.byte(i) == '/' { return file[0..i].clone() }
+    }
+    ""
+}
+
+priv fn basename_rel(file: str) -> str {
+    let i: u64 = file.len()
+    while i > 0 {
+        i -= 1
+        if file.byte(i) == '/' { return file[i + 1..file.len()].clone() }
+    }
+    file.clone()
+}
+
+priv fn manifest_probe(file: str) -> str {
+    let dir: str = dirname_rel(file)
+    if dir.len() == 0 { "__manifest__" } else { "${dir}/__manifest__" }
+}
+
+priv fn first_quoted_value(text: str) -> Option<str> {
+    let i: u64 = 0
+    while i < text.len() {
+        let c: u8 = text.byte(i)
+        if c == '"' || c == '\'' {
+            let parsed = read_quoted(text, i)
+            if parsed is .Some(pair) {
+                let (value, _): (str, u64) = pair
+                return .Some(value)
+            }
+            return .None
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn toml_package_name(text: str) -> Option<str> {
+    let in_package: bool = false
+    for line in text.lines() {
+        let trimmed: str = line.trim()
+        if trimmed.starts_with("[") {
+            in_package = trimmed == "[package]"
+            continue
+        }
+        if in_package && trimmed.starts_with("name") {
+            let eq: u64 = trimmed.find("=") ?? std.u64.MAX
+            if eq != std.u64.MAX {
+                let value: str = trimmed[eq + 1..].trim()
+                return first_quoted_value(value)
+            }
+        }
+    }
+    .None
+}
+
+priv fn pubspec_name(text: str) -> Option<str> {
+    for line in text.lines() {
+        let trimmed: str = line.trim()
+        if trimmed.starts_with("name:") {
+            let rest: str = trimmed[5..].trim()
+            let end: u64 = 0
+            while end < rest.len() && !is_ws(rest.byte(end)) && rest.byte(end) != '#' { end += 1 }
+            if end > 0 { return .Some(rest[0..end].clone()) }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn collect_manifest_names(root: str, files: Vec<str>, config: Config) -> Vec<ManifestName> needs { std.sys.Fs } {
+    let names: Vec<ManifestName> = []
+    for file in files {
+        if basename_rel(file) != "package.json" { continue }
+        let text: Option<str> = read_text_opt(std.path.join(root, file))
+        if text is .None { continue }
+        let raw: str = text ?? ""
+        let parsed: std.json.Value = try {
+            std.json.decode<std.json.Value>(raw)?
+        } catch {
+            std.json.Bad { .. } => continue,
+        }
+        let name_val: std.json.Value = parsed.get("name") ?? .Null
+        match name_val {
+            .Str { value } => {
+                match owner_for_path(manifest_probe(file), config) {
+                    .Some(owner) => names.push(ManifestName { name: value.clone(), owner }),
+                    .None => {},
+                }
+            },
+            _ => {},
+        }
+    }
+    names
+}
+
+priv fn collect_cargo_crates(root: str, files: Vec<str>, config: Config) -> Vec<ManifestName> needs { std.sys.Fs } {
+    let crates: Vec<ManifestName> = []
+    for file in files {
+        if basename_rel(file) != "Cargo.toml" { continue }
+        let text: Option<str> = read_text_opt(std.path.join(root, file))
+        if text is .None { continue }
+        let raw: str = text ?? ""
+        match toml_package_name(raw) {
+            .Some(name) => {
+                match owner_for_path(manifest_probe(file), config) {
+                    .Some(owner) => crates.push(ManifestName { name: name.replace("-", "_"), owner }),
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+    }
+    crates
+}
+
+priv fn collect_dart_packages(root: str, files: Vec<str>, config: Config) -> Vec<ManifestName> needs { std.sys.Fs } {
+    let packages: Vec<ManifestName> = []
+    for file in files {
+        if basename_rel(file) != "pubspec.yaml" { continue }
+        let text: Option<str> = read_text_opt(std.path.join(root, file))
+        if text is .None { continue }
+        let raw: str = text ?? ""
+        match pubspec_name(raw) {
+            .Some(name) => {
+                match owner_for_path(manifest_probe(file), config) {
+                    .Some(owner) => packages.push(ManifestName { name, owner }),
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+    }
+    packages
+}
+
+priv fn strip_jsonc(text: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    let chunk: u64 = 0
+    let n: u64 = text.len()
+    let in_string: bool = false
+    let quote: u8 = 0
+    let escaped: bool = false
+    while i < n {
+        let c: u8 = text.byte(i)
+        if in_string {
+            if escaped {
+                escaped = false
+            } else if c == '\\' {
+                escaped = true
+            } else if c == quote {
+                in_string = false
+            }
+            i += 1
+            continue
+        }
+        if c == '"' || c == '\'' {
+            in_string = true
+            quote = c
+            i += 1
+            continue
+        }
+        if c == '/' && i + 1 < n && text.byte(i + 1) == '/' {
+            out.push(text[chunk..i].clone())
+            i += 2
+            while i < n && text.byte(i) != '\n' { i += 1 }
+            chunk = i
+            continue
+        }
+        if c == '/' && i + 1 < n && text.byte(i + 1) == '*' {
+            out.push(text[chunk..i].clone())
+            i += 2
+            while i + 1 < n && !(text.byte(i) == '*' && text.byte(i + 1) == '/') { i += 1 }
+            i = if i + 1 < n { i + 2 } else { n }
+            chunk = i
+            continue
+        }
+        i += 1
+    }
+    out.push(text[chunk..n].clone())
+
+    let cleaned: str = ""
+    let j: u64 = 0
+    let seg: u64 = 0
+    while j < out.len() {
+        if out.byte(j) == ',' {
+            let k: u64 = j + 1
+            while k < out.len() && is_ws(out.byte(k)) { k += 1 }
+            if k < out.len() && (out.byte(k) == '}' || out.byte(k) == ']') {
+                cleaned.push(out[seg..j].clone())
+                j += 1
+                seg = j
+                continue
+            }
+        }
+        j += 1
+    }
+    cleaned.push(out[seg..out.len()].clone())
+    cleaned
+}
+
+priv fn collect_ts_rules(root: str, files: Vec<str>, config: Config) -> Vec<TsRule> needs { std.sys.Fs } {
+    let rules: Vec<TsRule> = []
+    for file in files {
+        let base_name: str = basename_rel(file)
+        if base_name != "tsconfig.json" && base_name != "jsconfig.json" { continue }
+        if is_ignored(file, config.ignore) { continue }
+        let text: Option<str> = read_text_opt(std.path.join(root, file))
+        if text is .None { continue }
+        let raw: str = strip_jsonc(text ?? "")
+        let parsed: std.json.Value = try {
+            std.json.decode<std.json.Value>(raw)?
+        } catch {
+            std.json.Bad { .. } => continue,
+        }
+        let options_val: std.json.Value = parsed.get("compilerOptions") ?? .Null
+        if !(options_val is .Object { .. }) { continue }
+        let config_dir: str = dirname_rel(file)
+        let base_url_rel: str = "."
+        let base_url_val: std.json.Value = options_val.get("baseUrl") ?? .Null
+        if base_url_val is .Str { value } { base_url_rel = value.clone() }
+        let base: str = std.path.normalize(std.path.join(if config_dir.len() == 0 { "." } else { config_dir }, base_url_rel))
+
+        let paths_val: std.json.Value = options_val.get("paths") ?? .Null
+        if paths_val is .Object { keys, values } {
+            let count: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..count {
+                let pattern: str = keys.get(i).clone()
+                let targets: Vec<str> = []
+                let target_val = values.get(i)
+                if target_val is .List { items } {
+                    for j in 0..items.len() {
+                        let item = items.get(j)
+                        if item is .Str { value } { targets.push(value.clone()) }
+                    }
+                }
+                if targets.len() > 0 {
+                    rules.push(TsRule { base: base.clone(), pattern, targets })
+                }
+            }
+        }
+        let base_targets: Vec<str> = []
+        base_targets.push("*")
+        rules.push(TsRule { base, pattern: "__baseUrl__", targets: base_targets })
+    }
+    rules
+}
+
+priv fn build_resolve_context(root: str, files: Vec<str>, config: Config) -> ResolveContext needs { std.sys.Fs } {
+    ResolveContext {
+        root: root.clone(),
+        package_names: collect_manifest_names(root, files, config),
+        ts_rules: collect_ts_rules(root, files, config),
+        cargo_crates: collect_cargo_crates(root, files, config),
+        dart_packages: collect_dart_packages(root, files, config),
+    }
+}
+
+priv fn resolve_exts() -> Vec<str> {
+    ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "vue", "svelte", "json", "css", "py", "go", "rs", "dart"]
+}
+
+priv fn try_file(candidate: str) -> Option<str> needs { std.sys.Fs } {
+    let normalized: str = std.path.normalize(candidate)
+    if is_file(normalized) { return .Some(normalized) }
+    let ext: str = extension_lower(normalized)
+    if ext == "js" || ext == "jsx" || ext == "mjs" || ext == "cjs" {
+        let alternatives: Vec<str> = if ext == "mjs" {
+            ["mts", "ts", "tsx"]
+        } else if ext == "cjs" {
+            ["cts", "ts", "tsx"]
+        } else {
+            ["ts", "tsx", "mts", "cts"]
+        }
+        for alt in alternatives {
+            let alt_path: str = std.path.with_extension(normalized, alt) ?? normalized
+            if is_file(alt_path) { return .Some(alt_path) }
+        }
+    }
+    if ext.len() == 0 || !contains_str(resolve_exts(), ext) {
+        for alt in resolve_exts() {
+            let with_ext: str = "${normalized}.${alt}"
+            if is_file(with_ext) { return .Some(with_ext) }
+        }
+    }
+    for alt in resolve_exts() {
+        let index_file: str = std.path.join(normalized, "index.${alt}")
+        if is_file(index_file) { return .Some(index_file) }
+    }
+    .None
+}
+
+priv fn resolve_js_specifier(spec: str, from_abs: str, ctx: ResolveContext, config: Config) -> Option<str> needs { std.sys.Fs } {
+    if spec.len() == 0 { return .None }
+    let first: u8 = spec.byte(0)
+    if first == '.' || first == '/' {
+        let candidate: str = if first == '/' {
+            std.path.join(ctx.root, spec[1..].clone())
+        } else {
+            std.path.join(parent_dir(from_abs), spec)
+        }
+        let resolved: Option<str> = try_file(candidate)
+        if resolved is .Some(path) {
+            if is_inside(ctx.root, path) {
+                return owner_for_path(rel_to_root(ctx.root, path), config)
+            }
+        }
+        return .None
+    }
+    if first == '#' || spec.starts_with("node:") || spec.starts_with("bun:") { return .None }
+
+    let best_name: str = ""
+    let best_owner: Option<str> = .None
+    let has_best: bool = false
+    for entry in ctx.package_names {
+        let name: str = entry.name
+        let matched: bool = spec == name || (spec.len() > name.len() && spec.starts_with(name) && spec.byte(name.len()) == '/')
+        if matched && (!has_best || name.len() > best_name.len()) {
+            best_name = name.clone()
+            best_owner = .Some(entry.owner.clone())
+            has_best = true
+        }
+    }
+    if best_owner is .Some(owner) { return .Some(owner) }
+
+    for rule in ctx.ts_rules {
+        if rule.pattern == "__baseUrl__" {
+            let candidate: str = std.path.join(std.path.join(ctx.root, rule.base), spec)
+            if try_file(candidate) is .Some(path) {
+                if is_inside(ctx.root, path) {
+                    let owner: Option<str> = owner_for_path(rel_to_root(ctx.root, path), config)
+                    if owner is .Some(found) { return .Some(found) }
+                }
+            }
+            continue
+        }
+        let star: u64 = rule.pattern.find("*") ?? std.u64.MAX
+        let wildcard: str = ""
+        let matches: bool = if star == std.u64.MAX {
+            spec == rule.pattern
+        } else {
+            let prefix: str = rule.pattern[0..star]
+            let suffix: str = rule.pattern[star + 1..]
+            if spec.len() >= prefix.len() + suffix.len() && spec.starts_with(prefix) && spec.ends_with(suffix) {
+                wildcard = spec[prefix.len()..spec.len() - suffix.len()].clone()
+                true
+            } else {
+                false
+            }
+        }
+        if !matches { continue }
+        for target in rule.targets {
+            let mapped: str = if target.contains("*") { target.replace("*", wildcard) } else { target.clone() }
+            let candidate: str = std.path.join(std.path.join(ctx.root, rule.base), mapped)
+            if try_file(candidate) is .Some(path) {
+                if is_inside(ctx.root, path) {
+                    let owner: Option<str> = owner_for_path(rel_to_root(ctx.root, path), config)
+                    if owner is .Some(found) { return .Some(found) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn resolve_python_import(item: ScannedImport, from_abs: str, ctx: ResolveContext, config: Config) -> Option<str> needs { std.sys.Fs } {
+    let spec: str = item.spec
+    let dots: u64 = 0
+    while dots < spec.len() && spec.byte(dots) == '.' { dots += 1 }
+    let remainder: str = if dots < spec.len() { spec[dots..].clone() } else { "" }
+    let parts: Vec<str> = if remainder.len() > 0 { remainder.split(".") } else { [] }
+
+    let bases: Vec<str> = []
+    if dots > 0 {
+        let base: str = parent_dir(from_abs)
+        let up: u64 = dots - 1
+        for _ in 0..up {
+            let next: str = parent_dir(base)
+            if next.len() > 0 { base = next }
+        }
+        bases.push(base)
+    } else {
+        bases.push(ctx.root.clone())
+        bases.push(std.path.join(ctx.root, "src"))
+        for pkg in config.packages {
+            for package_path in pkg.paths {
+                if package_path == "." { continue }
+                let pkg_root: str = join_root(ctx.root, package_path)
+                bases.push(pkg_root.clone())
+                bases.push(std.path.join(pkg_root, "src"))
+            }
+        }
+    }
+
+    for base in bases {
+        let target: str = base.clone()
+        for part in parts {
+            target = std.path.join(target, part)
+        }
+        let candidates: Vec<str> = []
+        if parts.len() > 0 {
+            candidates.push("${target}.py")
+            candidates.push(std.path.join(target, "__init__.py"))
+        } else {
+            candidates.push(std.path.join(base, "__init__.py"))
+        }
+        for name in item.names {
+            candidates.push(std.path.join(target, "${name}.py"))
+            candidates.push(std.path.join(std.path.join(target, name), "__init__.py"))
+        }
+        for candidate in candidates {
+            if is_file(candidate) && is_inside(ctx.root, candidate) {
+                let owner: Option<str> = owner_for_path(rel_to_root(ctx.root, candidate), config)
+                if owner is .Some(found) { return .Some(found) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn resolve_go_import(spec: str, from_abs: str, root: str, config: Config) -> Option<str> needs { std.sys.Fs } {
+    let current: str = parent_dir(from_abs)
+    let module_root: str = ""
+    let module_path: str = ""
+    let found: bool = false
+    let scanning: bool = true
+    while scanning {
+        let go_mod: str = std.path.join(current, "go.mod")
+        if is_file(go_mod) {
+            let text: str = read_text_opt(go_mod) ?? ""
+            for line in text.lines() {
+                let trimmed: str = line.trim()
+                if trimmed.starts_with("module ") {
+                    module_root = current.clone()
+                    module_path = trimmed[7..].trim().clone()
+                    found = true
+                    break
+                }
+            }
+            scanning = false
+        } else if current == root || current.len() == 0 {
+            scanning = false
+        } else {
+            let next: str = parent_dir(current)
+            if next.len() == 0 || next == current {
+                scanning = false
+            } else {
+                current = next
+            }
+        }
+    }
+    if !found { return .None }
+    let prefix_match: bool = spec == module_path || (spec.len() > module_path.len() && spec.starts_with(module_path) && spec.byte(module_path.len()) == '/')
+    if !prefix_match { return .None }
+    let suffix: str = if spec == module_path { "" } else { spec[module_path.len() + 1..].clone() }
+    let target_dir: str = if suffix.len() == 0 { module_root.clone() } else { std.path.normalize(std.path.join(module_root, suffix)) }
+    if !path_exists(target_dir) { return .None }
+    let rel: str = rel_to_root(root, target_dir)
+    let probe: str = if rel.len() == 0 || rel == "." { "__go__.go" } else { "${rel}/__go__.go" }
+    owner_for_path(probe, config)
+}
+
+priv fn find_manifest_owner(entries: Vec<ManifestName>, name: str) -> Option<str> {
+    for entry in entries {
+        if entry.name == name { return .Some(entry.owner.clone()) }
+    }
+    .None
+}
+
+priv fn resolve_import_target(item: ScannedImport, from_rel: str, from_abs: str, ext: str, ctx: ResolveContext, config: Config) -> Option<str> needs { std.sys.Fs } {
+    if is_js_ext(ext) {
+        return resolve_js_specifier(item.spec, from_abs, ctx, config)
+    }
+    if ext == "py" {
+        return resolve_python_import(item, from_abs, ctx, config)
+    }
+    if ext == "go" {
+        return resolve_go_import(item.spec, from_abs, ctx.root, config)
+    }
+    if ext == "rs" {
+        let owner: Option<str> = find_manifest_owner(ctx.cargo_crates, item.spec)
+        if owner is .Some(found) {
+            let self_owner: Option<str> = owner_for_path(from_rel, config)
+            if self_owner is .Some(me) && me == found { return .None }
+            return .Some(found)
+        }
+        return .None
+    }
+    if ext == "c" || ext == "h" || ext == "cc" || ext == "cpp" || ext == "cxx" || ext == "hpp" || ext == "hh" || ext == "hxx" {
+        let candidates: Vec<str> = [
+            std.path.join(parent_dir(from_abs), item.spec),
+            std.path.join(ctx.root, item.spec),
+            std.path.join(std.path.join(ctx.root, "include"), item.spec),
+            std.path.join(std.path.join(ctx.root, "src"), item.spec),
+        ]
+        for candidate in candidates {
+            if is_file(candidate) && is_inside(ctx.root, candidate) {
+                let owner: Option<str> = owner_for_path(rel_to_root(ctx.root, candidate), config)
+                if owner is .Some(found) { return .Some(found) }
+            }
+        }
+        return .None
+    }
+    if ext == "dart" {
+        if item.spec.starts_with("dart:") { return .None }
+        if item.spec.starts_with("package:") {
+            let rest: str = item.spec[8..].clone()
+            let slash: u64 = rest.find("/") ?? std.u64.MAX
+            if slash == std.u64.MAX { return .None }
+            let package_name: str = rest[0..slash].clone()
+            return find_manifest_owner(ctx.dart_packages, package_name)
+        }
+        let candidate: str = std.path.join(parent_dir(from_abs), item.spec)
+        if try_file(candidate) is .Some(path) {
+            if is_inside(ctx.root, path) {
+                return owner_for_path(rel_to_root(ctx.root, path), config)
+            }
+        }
+        return .None
+    }
+    .None
+}
