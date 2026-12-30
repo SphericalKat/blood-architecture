@@ -1,11 +1,76 @@
 namespace layered_architecture
 
+priv fn format_layers_line(layers: Vec<str>, closed_layers: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for layer in layers {
+        if contains_str(closed_layers, layer) {
+            parts.push("${layer} (closed)")
+        } else {
+            parts.push(layer.clone())
+        }
+    }
+    join_strings(parts, " < ")
+}
+
+priv fn format_nccd(ccd: u64, balanced: u64) -> str {
+    if balanced == 0 { return "0.00" }
+    let scaled: u64 = (ccd * 100 + balanced / 2) / balanced
+    let whole: u64 = scaled / 100
+    let frac: u64 = scaled % 100
+    if frac < 10 { "${whole}.0${frac}" } else { "${whole}.${frac}" }
+}
+
+priv fn pad_right(text: str, width: u64) -> str {
+    let out: str = text.clone()
+    let len: u64 = out.len()
+    while len < width {
+        out.push(" ")
+        len += 1
+    }
+    out
+}
+
+priv fn pad_left(text: str, width: u64) -> str {
+    let out: str = ""
+    let len: u64 = text.len()
+    while len < width {
+        out.push(" ")
+        len += 1
+    }
+    out.push(text)
+    out
+}
+
+priv fn foundation_order(result: CheckResult) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for layer in result.layers {
+        let in_layer: Vec<u64> = []
+        for i in 0..result.packages.len() {
+            if result.packages[i].layer == layer {
+                in_layer.push(i)
+            }
+        }
+        in_layer.sort_by { a, b => Ord.cmp(result.packages[a].name, result.packages[b].name) }
+        for idx in in_layer {
+            order.push(idx)
+        }
+    }
+    for i in 0..result.packages.len() {
+        let found: bool = false
+        for existing in order {
+            if existing == i { found = true }
+        }
+        if !found { order.push(i) }
+    }
+    order
+}
+
 pub fn format_check_result(result: CheckResult) -> str {
     let out: str = ""
     if result.ok {
         out.push("PASS ${result.config_path}\n")
-        out.push("Layers (low -> high): ${join_strings(result.layers, " < ")}\n")
-        out.push("Packages: ${result.packages.len()}; source files: ${result.files_scanned}; cross-package edges: ${result.edges.len()}\n")
+        out.push("Layers (low -> high): ${format_layers_line(result.layers, result.closed_layers)}\n")
+        out.push("Packages: ${result.packages.len()}; source files: ${result.files_scanned}; cross-package edges: ${result.edges.len()}; CCD: ${result.ccd}; NCCD: ${format_nccd(result.ccd, result.balanced_ccd)}\n")
         let same_count: u64 = 0
         for edge in result.edges {
             if edge.direction == "same" { same_count += 1 }
@@ -37,13 +102,15 @@ pub fn format_check_result(result: CheckResult) -> str {
 pub fn format_graph(result: CheckResult, format: str) -> str {
     if !result.has_config { return format_check_result(result) }
     if format == "mermaid" { return format_mermaid(result) }
+    if format == "dsm" { return format_dsm(result) }
 
     let out: str = ""
     out.push("Project: ${result.root}\n")
-    out.push("Layers (low -> high): ${join_strings(result.layers, " < ")}\n")
+    out.push("Layers (low -> high): ${format_layers_line(result.layers, result.closed_layers)}\n")
     out.push("Packages:\n")
     for pkg in result.packages {
-        out.push("  ${pkg.name} [${pkg.layer}] paths=${join_strings(pkg.paths, ", ")} files=${pkg.files}\n")
+        let cycle_tag: str = if pkg.in_cycle { " [cycle]" } else { "" }
+        out.push("  ${pkg.name} [${pkg.layer}]${cycle_tag} paths=${join_strings(pkg.paths, ", ")} files=${pkg.files} fan-in=${pkg.fan_in} fan-out=${pkg.fan_out} blast=${pkg.blast_radius} cd=${pkg.dep_cone}\n")
     }
     out.push("Dependencies:\n")
     if result.edges.len() == 0 {
@@ -60,13 +127,191 @@ pub fn format_graph(result: CheckResult, format: str) -> str {
                 shown += 1
             }
             if edge.sites.len() > 3 { sites.push(", +${edge.sites.len() - 3} more") }
-            out.push("  ${edge.from} [${edge.from_layer}] -> ${edge.to} [${edge.to_layer}] (${edge.direction}, ${edge.sites.len()} import${if edge.sites.len() == 1 { "" } else { "s" }}: ${sites})\n")
+            let skip_note: str = if edge.skipped_closed.len() > 0 {
+                ", skips closed: ${join_strings(edge.skipped_closed, ", ")}"
+            } else {
+                ""
+            }
+            out.push("  ${edge.from} [${edge.from_layer}] -> ${edge.to} [${edge.to_layer}] (${edge.direction}${skip_note}, ${edge.sites.len()} import${if edge.sites.len() == 1 { "" } else { "s" }}: ${sites})\n")
+        }
+    }
+    out.push("Metrics: CCD=${result.ccd} (balanced=${result.balanced_ccd}) NCCD=${format_nccd(result.ccd, result.balanced_ccd)}\n")
+    if !result.ok {
+        out.push("Violations:\n")
+        for violation in result.violations {
+            out.push("  - [${violation.rule}] ${violation.message}\n")
+        }
+    }
+    out
+}
+
+pub fn format_metrics(result: CheckResult) -> str {
+    if !result.has_config { return format_check_result(result) }
+    let order: Vec<u64> = foundation_order(result)
+    let name_w: u64 = 7
+    let layer_w: u64 = 5
+    for idx in order {
+        let pkg = result.packages[idx]
+        if pkg.name.len() > name_w { name_w = pkg.name.len() }
+        if pkg.layer.len() > layer_w { layer_w = pkg.layer.len() }
+    }
+
+    let out: str = ""
+    out.push("Project: ${result.root}\n")
+    out.push("Layers (low -> high): ${format_layers_line(result.layers, result.closed_layers)}\n")
+    out.push("Graph: packages=${result.packages.len()} files=${result.files_scanned} edges=${result.edges.len()} CCD=${result.ccd} balanced=${result.balanced_ccd} NCCD=${format_nccd(result.ccd, result.balanced_ccd)}\n\n")
+    out.push("${pad_right("Package", name_w)}  ${pad_right("Layer", layer_w)}  Files  FanIn  FanOut  Blast    CD  Cycle\n")
+    for idx in order {
+        let pkg = result.packages[idx]
+        let cycle_str: str = if pkg.in_cycle { "yes" } else { "-" }
+        out.push("${pad_right(pkg.name, name_w)}  ${pad_right(pkg.layer, layer_w)}  ${pad_left("${pkg.files}", 5)}  ${pad_left("${pkg.fan_in}", 5)}  ${pad_left("${pkg.fan_out}", 6)}  ${pad_left("${pkg.blast_radius}", 5)}  ${pad_left("${pkg.dep_cone}", 4)}  ${cycle_str}\n")
+    }
+    if result.cycles.len() > 0 {
+        out.push("\nCycles (SCCs):\n")
+        for group in result.cycles {
+            out.push("  - ${join_strings(group, ", ")}\n")
+        }
+    }
+    if !result.ok {
+        out.push("\nViolations:\n")
+        for violation in result.violations {
+            out.push("  - [${violation.rule}] ${violation.message}\n")
+        }
+    }
+    out
+}
+
+priv fn find_edge(edges: Vec<Edge>, from: str, to: str) -> Option<u64> {
+    for i in 0..edges.len() {
+        if edges[i].from == from && edges[i].to == to { return .Some(i) }
+    }
+    .None
+}
+
+priv fn format_dsm(result: CheckResult) -> str {
+    let order: Vec<u64> = foundation_order(result)
+    let n: u64 = order.len()
+    let label_w: u64 = 12
+    let labels: Vec<str> = []
+    for r in 0..n {
+        let pkg = result.packages[order[r]]
+        let star: str = if pkg.in_cycle { "*" } else { "" }
+        let label: str = "${pad_left("${r + 1}", 2)}  ${pkg.name} [${pkg.layer}]${star}"
+        if label.len() > label_w { label_w = label.len() }
+        labels.push(label)
+    }
+
+    let cell_w: u64 = 4
+    let out: str = ""
+    out.push("Project: ${result.root}\n")
+    out.push("Layers (low -> high): ${format_layers_line(result.layers, result.closed_layers)}\n")
+    out.push("Dependency Structure Matrix (consumer ↓ / dependency →, foundation-first):\n")
+    out.push("Legend: . = self, N = imports, !N = layer inversion (upper triangle), ~N = closed-layer skip, * = in cycle\n\n")
+
+    out.push("${pad_right("Consumer \\ Dep", label_w)} |")
+    for c in 0..n {
+        out.push(pad_left("${c + 1}", cell_w))
+    }
+    out.push("\n")
+    let sep_len: u64 = label_w + 2 + n * cell_w
+    let sep: str = ""
+    for _ in 0..sep_len { sep.push("-") }
+    out.push("${sep}\n")
+
+    for r in 0..n {
+        let from_pkg = result.packages[order[r]]
+        out.push("${pad_right(labels[r], label_w)} |")
+        for c in 0..n {
+            let cell: str = if r == c {
+                "."
+            } else {
+                let to_pkg = result.packages[order[c]]
+                match find_edge(result.edges, from_pkg.name, to_pkg.name) {
+                    .Some(edge_idx) => {
+                        let edge = result.edges[edge_idx]
+                        let count: u64 = edge.sites.len()
+                        if edge.direction == "up" {
+                            "!${count}"
+                        } else if edge.skipped_closed.len() > 0 {
+                            "~${count}"
+                        } else {
+                            "${count}"
+                        }
+                    },
+                    .None => "",
+                }
+            }
+            out.push(pad_left(cell, cell_w))
+        }
+        out.push("\n")
+    }
+
+    out.push("\nMetrics: CCD=${result.ccd} (balanced=${result.balanced_ccd}) NCCD=${format_nccd(result.ccd, result.balanced_ccd)}\n")
+    if result.cycles.len() > 0 {
+        out.push("Cycles (SCCs):\n")
+        for group in result.cycles {
+            out.push("  - ${join_strings(group, ", ")}\n")
         }
     }
     if !result.ok {
         out.push("Violations:\n")
         for violation in result.violations {
             out.push("  - [${violation.rule}] ${violation.message}\n")
+        }
+    }
+    out
+}
+
+pub fn format_hotspots(report: HotspotReport) -> str {
+    if !report.ok {
+        return "ERROR: ${report.error}\n"
+    }
+    let out: str = ""
+    out.push("Path: ${report.target}\n")
+    out.push("Commits analyzed: ${report.commits_analyzed} (skipped ${report.commits_skipped} commit(s) with >${report.max_commit_files} files)\n\n")
+
+    out.push("Top ${report.limit} High-Churn Files:\n")
+    if report.file_churn.len() == 0 {
+        out.push("  (none)\n")
+    } else {
+        let shown: u64 = std.num.min<u64>(report.limit, report.file_churn.len())
+        for i in 0..shown {
+            let item = report.file_churn[i]
+            let tag: str = if item.pkg.len() > 0 { "  [${item.pkg}]" } else { "" }
+            out.push("  ${pad_left("${item.count}", 4)}  ${item.file}${tag}\n")
+        }
+    }
+
+    out.push("\nTop ${report.limit} Temporal Co-Change Pairs:\n")
+    if report.co_changes.len() == 0 {
+        out.push("  (none)\n")
+    } else {
+        let shown: u64 = std.num.min<u64>(report.limit, report.co_changes.len())
+        for i in 0..shown {
+            let item = report.co_changes[i]
+            let tag: str = if item.pkg_a.len() > 0 && item.pkg_b.len() > 0 {
+                if item.pkg_a != item.pkg_b {
+                    "  [${item.pkg_a} <-> ${item.pkg_b}, cross-package]"
+                } else {
+                    "  [${item.pkg_a}]"
+                }
+            } else {
+                ""
+            }
+            out.push("  ${pad_left("${item.count}", 4)}  ${item.file_a}  <->  ${item.file_b}${tag}\n")
+        }
+    }
+
+    if report.has_config {
+        out.push("\nTop ${report.limit} Cross-Package Co-Change Pairs:\n")
+        if report.cross_pkg_co_changes.len() == 0 {
+            out.push("  (none)\n")
+        } else {
+            let shown: u64 = std.num.min<u64>(report.limit, report.cross_pkg_co_changes.len())
+            for i in 0..shown {
+                let item = report.cross_pkg_co_changes[i]
+                out.push("  ${pad_left("${item.count}", 4)}  ${item.file_a} [${item.pkg_a}]  <->  ${item.file_b} [${item.pkg_b}]\n")
+            }
         }
     }
     out
@@ -80,7 +325,12 @@ priv fn format_mermaid(result: CheckResult) -> str {
     let out: str = "flowchart BT\n"
     for layer_idx in 0..result.layers.len() {
         let layer_name: str = result.layers[layer_idx]
-        out.push("  subgraph L${layer_idx}[\"${mermaid_safe(layer_name)}\"]\n")
+        let label: str = if contains_str(result.closed_layers, layer_name) {
+            "${layer_name} (closed)"
+        } else {
+            layer_name.clone()
+        }
+        out.push("  subgraph L${layer_idx}[\"${mermaid_safe(label)}\"]\n")
         for pkg_idx in 0..result.packages.len() {
             let pkg = result.packages[pkg_idx]
             if pkg.layer == layer_name {
@@ -93,8 +343,10 @@ priv fn format_mermaid(result: CheckResult) -> str {
         let edge = result.edges[edge_idx]
         let from_idx: u64 = package_name_index(result.packages, edge.from)
         let to_idx: u64 = package_name_index(result.packages, edge.to)
-        let arrow: str = if edge.direction == "up" { "-.->" } else { "-->" }
-        out.push("  pkg_${from_idx} ${arrow}|\"${edge.sites.len()} import${if edge.sites.len() == 1 { "" } else { "s" }} (${edge.direction})\"| pkg_${to_idx}\n")
+        let is_bad: bool = edge.direction == "up" || edge.skipped_closed.len() > 0
+        let arrow: str = if is_bad { "-.->" } else { "-->" }
+        let kind: str = if edge.skipped_closed.len() > 0 { "skip" } else { edge.direction.clone() }
+        out.push("  pkg_${from_idx} ${arrow}|\"${edge.sites.len()} import${if edge.sites.len() == 1 { "" } else { "s" }} (${kind})\"| pkg_${to_idx}\n")
     }
     out
 }

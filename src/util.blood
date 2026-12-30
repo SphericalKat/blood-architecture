@@ -158,6 +158,7 @@ priv fn is_source_ext(ext: str) -> bool {
         || ext == "mjs" || ext == "cjs" || ext == "vue" || ext == "svelte" || ext == "py"
         || ext == "go" || ext == "rs" || ext == "c" || ext == "h" || ext == "cc" || ext == "cpp"
         || ext == "cxx" || ext == "hpp" || ext == "hh" || ext == "hxx" || ext == "dart"
+        || ext == "blood"
 }
 
 priv fn is_js_ext(ext: str) -> bool {
@@ -166,13 +167,19 @@ priv fn is_js_ext(ext: str) -> bool {
 }
 
 priv fn is_source_path(file: str) -> bool {
-    is_source_ext(extension_lower(file))
+    let ext: str = extension_lower(file)
+    if ext == "blood" {
+        let name: str = std.path.file_name(file) ?? ""
+        return name != "package.blood" && name != "workspace.blood"
+    }
+    is_source_ext(ext)
 }
 
 priv fn is_manifest_path(file: str) -> bool {
     let name: str = std.path.file_name(file) ?? ""
     return name == "package.json" || name == "tsconfig.json" || name == "jsconfig.json"
         || name == "pyproject.toml" || name == "go.mod" || name == "Cargo.toml" || name == "pubspec.yaml"
+        || name == "package.blood" || name == "workspace.blood"
 }
 
 priv fn join_root(root: str, rel: str) -> str {

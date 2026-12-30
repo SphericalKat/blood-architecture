@@ -1,0 +1,185 @@
+namespace layered_architecture
+
+priv fn test_write_file(root: str, rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let abs: str = std.path.join(root, rel)
+    let parent: str = std.path.parent(abs) ?? ""
+    if parent.len() > 0 { std.sys.Fs.make_dir_all(parent)? }
+    std.sys.write_text(abs, text)?
+}
+
+priv fn test_has_edge(result: CheckResult, from: str, to: str) -> bool {
+    for edge in result.edges {
+        if edge.from == from && edge.to == to { return true }
+    }
+    false
+}
+
+priv fn test_edge_specs(result: CheckResult, from: str, to: str) -> Vec<str> {
+    let specs: Vec<str> = []
+    for edge in result.edges {
+        if edge.from == from && edge.to == to {
+            for site in edge.sites {
+                specs.push(site.spec.clone())
+            }
+        }
+    }
+    specs
+}
+
+priv fn test_has_violation(result: CheckResult, rule: str) -> bool {
+    for violation in result.violations {
+        if violation.rule == rule { return true }
+    }
+    false
+}
+
+test "blood scans source files and excludes package and workspace manifests" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("arch-blood-scan")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+
+        test_write_file(root, "architecture.json", "{\"layers\":[\"foundation\",\"app\"],\"packages\":{\"core\":{\"paths\":[\"core\"],\"layer\":\"foundation\"},\"app\":{\"paths\":[\"app\"],\"layer\":\"app\"}}}")?
+        test_write_file(root, "package.blood", "Package {\n    name: \"demo\"\n}\n")?
+        test_write_file(root, "workspace.blood", "Workspace { members: [\"core\", \"app\"] }\n")?
+        test_write_file(root, "core/package.blood", "Package {\n    name: \"core\"\n}\n")?
+        test_write_file(root, "core/lib.blood", "namespace demo\n\npub fn helper() -> u64 {\n    1\n}\n")?
+        test_write_file(root, "app/main.blood", "namespace demo\n\npub fn entry() -> u64 {\n    helper()\n}\n")?
+
+        let result: CheckResult = check_project(root)
+        assert result.files_scanned == 2
+        assert test_has_edge(result, "app", "core")
+        let specs: Vec<str> = test_edge_specs(result, "app", "core")
+        assert specs.contains("helper")
+    }
+}
+
+test "blood init discovers packages from package.blood manifests" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("arch-blood-init")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+
+        test_write_file(root, "lib/package.blood", "Package {\n    name: \"demo_lib\"\n}\n")?
+        test_write_file(root, "lib/src/lib.blood", "namespace demo_lib\n\npub fn ping() -> u64 {\n    1\n}\n")?
+
+        let result: InitResult = init_project(root, false)
+        assert result.ok
+        match result.check {
+            .Some(check) => {
+                assert check.files_scanned == 1
+                assert check.packages.len() == 1
+                assert check.packages[0].name == "demo_lib"
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "shared namespace blood pub symbols resolve across packages" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("arch-blood-shared")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+
+        test_write_file(root, "architecture.json", "{\"layers\":[\"foundation\",\"mid\",\"app\"],\"packages\":{\"base\":{\"paths\":[\"base\"],\"layer\":\"foundation\"},\"mid\":{\"paths\":[\"mid\"],\"layer\":\"mid\"},\"top\":{\"paths\":[\"top\"],\"layer\":\"app\"}}}")?
+        test_write_file(root, "base/symbols.blood", "namespace shared\n\npub const LIMIT: u64 = 3\npub trait Render {\n}\npub type Alias = u64\npub struct Widget {\n    id: u64\n}\npub enum Mode {\n    On\n}\npub extern service Bridge {\n}\npub fn make() -> u64 {\n    LIMIT\n}\n")?
+        test_write_file(root, "mid/file.blood", "namespace shared\n\npub fn use_base(w: Widget, a: Alias, m: Mode, r: Render) -> u64 needs { Bridge } {\n    let local = Widget { id: 1 }\n    make() + LIMIT\n}\n")?
+        test_write_file(root, "top/file.blood", "namespace shared\n\npub fn use_mid() -> u64 {\n    use_base()\n}\n")?
+
+        let result: CheckResult = check_project(root)
+        assert result.files_scanned == 3
+        assert test_has_edge(result, "mid", "base")
+        assert test_has_edge(result, "top", "mid")
+        assert !test_has_edge(result, "top", "base")
+        let specs: Vec<str> = test_edge_specs(result, "mid", "base")
+        assert specs.contains("Widget")
+        assert specs.contains("Alias")
+        assert specs.contains("Mode")
+        assert specs.contains("Render")
+        assert specs.contains("Bridge")
+        assert specs.contains("make")
+        assert specs.contains("LIMIT")
+    }
+}
+
+test "distinct namespace blood qualified references resolve across packages" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("arch-blood-qualified")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+
+        test_write_file(root, "architecture.json", "{\"layers\":[\"foundation\",\"app\"],\"packages\":{\"alpha\":{\"paths\":[\"alpha\"],\"layer\":\"foundation\"},\"beta\":{\"paths\":[\"beta\"],\"layer\":\"app\"}}}")?
+        test_write_file(root, "alpha/package.blood", "Package {\n    name: \"alpha_pkg\"\n}\n")?
+        test_write_file(root, "alpha/lib.blood", "namespace alpha_ns\n\npub fn alpha_fn() -> u64 {\n    1\n}\n")?
+        test_write_file(root, "beta/lib.blood", "namespace beta_ns\n\npub fn beta_fn() -> u64 {\n    alpha_ns.alpha_fn() + alpha_pkg.alpha_fn() + other_ns.alpha_fn()\n}\n")?
+
+        let result: CheckResult = check_project(root)
+        assert test_has_edge(result, "beta", "alpha")
+        let specs: Vec<str> = test_edge_specs(result, "beta", "alpha")
+        assert specs.contains("alpha_ns.alpha_fn")
+        assert specs.contains("alpha_pkg.alpha_fn")
+        assert !specs.contains("other_ns.alpha_fn")
+    }
+}
+
+test "blood references ignore comments strings fields locals and external package names" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("arch-blood-filter")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+
+        test_write_file(root, "architecture.json", "{\"layers\":[\"foundation\",\"app\"],\"packages\":{\"base\":{\"paths\":[\"base\"],\"layer\":\"foundation\"},\"ui\":{\"paths\":[\"ui\"],\"layer\":\"app\"},\"app\":{\"paths\":[\"app\"],\"layer\":\"app\"}}}")?
+        test_write_file(root, "base/lib.blood", "namespace shared\n\npub fn avatar() -> u64 {\n    1\n}\npub fn main() -> u64 {\n    2\n}\npub fn real_helper() -> u64 {\n    3\n}\n")?
+        test_write_file(root, "ui/theme.blood", "namespace shared\n\npub struct Theme {\n    dark: bool\n}\n")?
+        test_write_file(root, "app/main.blood", "namespace shared\n\npriv struct Local {\n    avatar: u64\n    main: u64\n}\n\npriv fn shadowed(avatar: u64, main: u64) -> u64 {\n    let avatar = avatar + main\n    let main = avatar\n    let x = Local { avatar: 1, main: 2 }\n    x.avatar + x.main + avatar + main\n}\n\npub fn entry() -> u64 {\n    // avatar main in a comment\n    let text = \"avatar main real_helper\"\n    let _ = text\n    let item = shadowed(1, 2)\n    let t = ui.Theme { dark: true }\n    item + real_helper()\n}\n")?
+
+        let result: CheckResult = check_project(root)
+        assert result.files_scanned == 3
+        assert test_has_edge(result, "app", "base")
+        let specs: Vec<str> = test_edge_specs(result, "app", "base")
+        assert specs.len() == 1
+        assert specs[0] == "real_helper"
+        assert !test_has_edge(result, "app", "ui")
+        assert !test_has_edge(result, "ui", "app")
+        assert result.ok
+    }
+}
+
+test "blood layer inversion is detected" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("arch-blood-inversion")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+
+        test_write_file(root, "architecture.json", "{\"layers\":[\"foundation\",\"app\"],\"packages\":{\"core\":{\"paths\":[\"core\"],\"layer\":\"foundation\"},\"app\":{\"paths\":[\"app\"],\"layer\":\"app\"}}}")?
+        test_write_file(root, "app/lib.blood", "namespace shared\n\npub fn upward_call() -> u64 {\n    1\n}\n")?
+        test_write_file(root, "core/lib.blood", "namespace shared\n\npub fn core_entry() -> u64 {\n    upward_call()\n}\n")?
+
+        let result: CheckResult = check_project(root)
+        assert !result.ok
+        assert test_has_edge(result, "core", "app")
+        assert test_has_violation(result, "layer-inversion")
+    }
+}
+
+test "blood dependency cycle is detected" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("arch-blood-cycle")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+
+        test_write_file(root, "architecture.json", "{\"layers\":[\"foundation\",\"app\"],\"packages\":{\"a\":{\"paths\":[\"a\"],\"layer\":\"foundation\"},\"b\":{\"paths\":[\"b\"],\"layer\":\"app\"}}}")?
+        test_write_file(root, "a/lib.blood", "namespace shared\n\npub fn a_fn() -> u64 {\n    1\n}\npub fn a_entry() -> u64 {\n    b_fn()\n}\n")?
+        test_write_file(root, "b/lib.blood", "namespace shared\n\npub fn b_fn() -> u64 {\n    1\n}\npub fn b_entry() -> u64 {\n    a_fn()\n}\n")?
+
+        let result: CheckResult = check_project(root)
+        assert !result.ok
+        assert test_has_edge(result, "a", "b")
+        assert test_has_edge(result, "b", "a")
+        assert result.cycles.len() == 1
+        assert result.cycles[0].contains("a")
+        assert result.cycles[0].contains("b")
+        assert test_has_violation(result, "dependency-cycle")
+    }
+}

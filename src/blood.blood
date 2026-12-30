@@ -1,0 +1,440 @@
+namespace layered_architecture
+
+// Blood has no import statements: cross-package dependencies come from qualified
+// namespace references and, when packages share a namespace, references to top-level
+// `pub` declarations. The scanner builds a project-wide symbol index first, then walks
+// each file's non-comment, non-string tokens.
+
+@derive(Copy, Eq)
+priv enum BloodTokKind {
+    Word,
+    Punct,
+}
+
+priv struct BloodTok {
+    kind: BloodTokKind
+    text: str
+    line: u64
+}
+
+priv struct BloodSymbol {
+    name: str
+    owner: str
+    ns: str
+}
+
+priv struct BloodNamespace {
+    name: str
+    owner: str
+}
+
+priv struct BloodManifest {
+    name: str
+    owner: str
+}
+
+priv struct BloodIndex {
+    symbols: Vec<BloodSymbol>
+    namespaces: Vec<BloodNamespace>
+    manifests: Vec<BloodManifest>
+}
+
+priv fn tokenize_blood(source: str) -> Vec<BloodTok> {
+    let lines = source.lines()
+    let lx: syntax.Lexer = syntax.start("blood")
+    let spans: Vec<syntax.Span> = []
+    let tokens: Vec<BloodTok> = []
+
+    for idx in 0..lines.len() {
+        let line: str = lines[idx]
+        syntax.lex_line(mut lx, line, mut spans)
+        for sp in spans {
+            if sp.tone is .Space || sp.tone is .Comment || sp.tone is .StringLit || sp.tone is .Number {
+                continue
+            }
+            if sp.start >= sp.end || sp.end > line.len() {
+                continue
+            }
+            let txt: str = line[sp.start..sp.end].clone()
+            if txt.len() == 0 {
+                continue
+            }
+            if sp.tone is .Punctuation || sp.tone is .Operator {
+                for b_idx in 0..txt.len() {
+                    let ch: str = txt[b_idx..b_idx + 1].clone()
+                    tokens.push(BloodTok { kind: .Punct, text: ch, line: idx + 1 })
+                }
+            } else if is_ident_start(txt.byte(0)) {
+                tokens.push(BloodTok { kind: .Word, text: txt, line: idx + 1 })
+            }
+        }
+    }
+
+    tokens
+}
+
+priv fn parse_blood_package_name(source: str) -> Option<str> {
+    for line in source.lines() {
+        let trimmed: str = line.trim()
+        if trimmed.starts_with("name:") || trimmed.starts_with("name :") {
+            let colon: u64 = trimmed.find(":") ?? std.u64.MAX
+            if colon == std.u64.MAX { continue }
+            let rest: str = trimmed[colon + 1..].trim()
+            if rest.len() >= 2 && rest.byte(0) == '"' {
+                let end_rel: u64 = rest[1..].find("\"") ?? std.u64.MAX
+                if end_rel != std.u64.MAX {
+                    let name: str = rest[1..1 + end_rel].trim()
+                    if name.len() > 0 { return .Some(name.clone()) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn read_blood_namespace(tokens: Vec<BloodTok>, start: u64) -> (str, u64) {
+    let n: u64 = tokens.len()
+    let ns: str = ""
+    let i: u64 = start
+    if i < n && tokens[i].kind is .Word {
+        ns.push(tokens[i].text.clone())
+        i += 1
+        while i + 1 < n && tokens[i].kind is .Punct && tokens[i].text == "." && tokens[i + 1].kind is .Word {
+            ns.push(".")
+            ns.push(tokens[i + 1].text.clone())
+            i += 2
+        }
+    }
+    (ns, i)
+}
+
+priv fn blood_decl_name(tokens: Vec<BloodTok>, pub_idx: u64) -> Option<(str, str)> {
+    let n: u64 = tokens.len()
+    let kind_idx: u64 = pub_idx + 1
+    if kind_idx >= n || !(tokens[kind_idx].kind is .Word) { return .None }
+    let kind: str = tokens[kind_idx].text.clone()
+    let name_idx: u64 = if kind == "extern" {
+        if kind_idx + 2 < n && tokens[kind_idx + 1].kind is .Word
+            && tokens[kind_idx + 1].text == "service"
+            && tokens[kind_idx + 2].kind is .Word {
+            kind_idx + 2
+        } else {
+            return .None
+        }
+    } else if kind == "fn" || kind == "struct" || kind == "enum" || kind == "const" || kind == "trait" || kind == "type" {
+        if kind_idx + 1 < n && tokens[kind_idx + 1].kind is .Word {
+            kind_idx + 1
+        } else {
+            return .None
+        }
+    } else {
+        return .None
+    }
+    .Some((kind, tokens[name_idx].text.clone()))
+}
+
+priv fn index_blood_file(tokens: Vec<BloodTok>, owner: str, mut index: BloodIndex) {
+    let n: u64 = tokens.len()
+    let depth: u64 = 0
+    let ns: str = ""
+    let i: u64 = 0
+    while i < n {
+        let tok: BloodTok = tokens[i]
+        if tok.kind is .Word {
+            if tok.text == "namespace" && depth == 0 {
+                let parsed: (str, u64) = read_blood_namespace(tokens, i + 1)
+                ns = parsed.0
+                let next_i: u64 = parsed.1
+                if ns.len() > 0 && !blood_has_namespace(index.namespaces, ns, owner) {
+                    index.namespaces.push(BloodNamespace { name: ns.clone(), owner: owner.clone() })
+                }
+                if next_i > i + 1 {
+                    i = next_i
+                    continue
+                }
+            } else if tok.text == "pub" && depth == 0 {
+                match blood_decl_name(tokens, i) {
+                    .Some(decl) => {
+                        index.symbols.push(BloodSymbol {
+                            name: decl.1.clone(),
+                            owner: owner.clone(),
+                            ns: ns.clone(),
+                        })
+                    },
+                    .None => {},
+                }
+            }
+        }
+        if tok.kind is .Punct && tok.text == "{" {
+            depth += 1
+        } else if tok.kind is .Punct && tok.text == "}" {
+            if depth > 0 { depth -= 1 }
+        }
+        i += 1
+    }
+}
+
+priv fn blood_has_namespace(entries: Vec<BloodNamespace>, ns: str, owner: str) -> bool {
+    for entry in entries {
+        if entry.name == ns && entry.owner == owner { return true }
+    }
+    false
+}
+
+priv fn add_blood_shadow(mut shadows: Vec<str>, name: str) {
+    if name.len() == 0 { return }
+    if !contains_str(shadows, name) { shadows.push(name.clone()) }
+}
+
+priv fn collect_blood_shadows(tokens: Vec<BloodTok>) -> Vec<str> {
+    let shadows: Vec<str> = []
+    let n: u64 = tokens.len()
+    let i: u64 = 0
+    while i < n {
+        let tok: BloodTok = tokens[i]
+        if tok.kind is .Word {
+            let text: str = tok.text.clone()
+            if text == "fn" || text == "struct" || text == "enum" || text == "const" || text == "trait" || text == "type" {
+                if i + 1 < n && tokens[i + 1].kind is .Word {
+                    add_blood_shadow(mut shadows, tokens[i + 1].text.clone())
+                }
+            }
+            if text == "service" {
+                if i + 1 < n && tokens[i + 1].kind is .Word {
+                    add_blood_shadow(mut shadows, tokens[i + 1].text.clone())
+                }
+            }
+            if text == "let" {
+                let mut_j: u64 = i + 1
+                if mut_j < n && tokens[mut_j].kind is .Word && tokens[mut_j].text == "mut" {
+                    mut_j += 1
+                }
+                if mut_j < n && tokens[mut_j].kind is .Word {
+                    add_blood_shadow(mut shadows, tokens[mut_j].text.clone())
+                } else if mut_j < n && tokens[mut_j].kind is .Punct && (tokens[mut_j].text == "." || tokens[mut_j].text == "(" || tokens[mut_j].text == "[") {
+                    let pattern_depth: u64 = 0
+                    let k: u64 = mut_j
+                    while k < n {
+                        let ktok: BloodTok = tokens[k]
+                        if ktok.kind is .Punct {
+                            if ktok.text == "." {
+                                k += 1
+                                continue
+                            }
+                            if ktok.text == "(" || ktok.text == "[" || ktok.text == "{" { pattern_depth += 1 }
+                            else if ktok.text == ")" || ktok.text == "]" || ktok.text == "}" {
+                                if pattern_depth > 0 { pattern_depth -= 1 }
+                            } else if ktok.text == "=" && pattern_depth == 0 {
+                                break
+                            }
+                        } else if ktok.kind is .Word && pattern_depth > 0 {
+                            add_blood_shadow(mut shadows, ktok.text.clone())
+                        }
+                        k += 1
+                    }
+                }
+            }
+            if text == "for" {
+                let mut_j: u64 = i + 1
+                if mut_j < n && tokens[mut_j].kind is .Word && (tokens[mut_j].text == "mut" || tokens[mut_j].text == "move") {
+                    mut_j += 1
+                }
+                if mut_j < n && tokens[mut_j].kind is .Word {
+                    add_blood_shadow(mut shadows, tokens[mut_j].text.clone())
+                }
+            }
+            if text == "fn" {
+                let mut_j: u64 = i + 2
+                while mut_j < n {
+                    let jtok: BloodTok = tokens[mut_j]
+                    if jtok.kind is .Punct && (jtok.text == "(" || jtok.text == "{" || jtok.text == ";") { break }
+                    mut_j += 1
+                }
+                if mut_j < n && tokens[mut_j].kind is .Punct && tokens[mut_j].text == "(" {
+                    let paren_depth: u64 = 1
+                    let k: u64 = mut_j + 1
+                    while k < n && paren_depth > 0 {
+                        let ktok: BloodTok = tokens[k]
+                        if ktok.kind is .Punct {
+                            if ktok.text == "(" { paren_depth += 1 }
+                            else if ktok.text == ")" { paren_depth -= 1 }
+                        } else if paren_depth == 1 && ktok.kind is .Word {
+                            if k + 1 < n && tokens[k + 1].kind is .Punct && tokens[k + 1].text == ":" {
+                                add_blood_shadow(mut shadows, ktok.text.clone())
+                            }
+                        }
+                        k += 1
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    shadows
+}
+
+priv fn blood_namespace_owners(index: BloodIndex, ns: str) -> Vec<str> {
+    let owners: Vec<str> = []
+    for entry in index.namespaces {
+        if entry.name == ns && !contains_str(owners, entry.owner) {
+            owners.push(entry.owner.clone())
+        }
+    }
+    owners
+}
+
+priv fn blood_owner_has_symbol(index: BloodIndex, owner: str, name: str) -> bool {
+    for sym in index.symbols {
+        if sym.owner == owner && sym.name == name { return true }
+    }
+    false
+}
+
+priv fn blood_owner_namespace_has_symbol(index: BloodIndex, owner: str, ns: str, name: str) -> bool {
+    for sym in index.symbols {
+        if sym.owner == owner && sym.ns == ns && sym.name == name { return true }
+    }
+    false
+}
+
+priv fn add_blood_ref(mut out: Vec<BloodRef>, from: str, to: str, file: str, line: u64, spec: str) {
+    if from == to { return }
+    for ref in out {
+        if ref.from == from && ref.to == to && ref.file == file && ref.line == line && ref.spec == spec {
+            return
+        }
+    }
+    out.push(BloodRef {
+        from: from.clone(),
+        to: to.clone(),
+        file: file.clone(),
+        line,
+        spec: spec.clone(),
+    })
+}
+
+priv fn scan_blood_qualified(prefix: str, member: str, line: u64, owner: str, file: str, index: BloodIndex, mut out: Vec<BloodRef>) {
+    let owners: Vec<str> = blood_namespace_owners(index, prefix)
+    for target in owners {
+        if target == owner { continue }
+        if blood_owner_namespace_has_symbol(index, target, prefix, member) {
+            add_blood_ref(mut out, owner.clone(), target.clone(), file.clone(), line, "${prefix}.${member}")
+        }
+    }
+    for manifest in index.manifests {
+        if manifest.name != prefix || manifest.owner == owner { continue }
+        if blood_owner_has_symbol(index, manifest.owner, member) {
+            add_blood_ref(mut out, owner.clone(), manifest.owner.clone(), file.clone(), line, "${prefix}.${member}")
+        }
+    }
+}
+
+priv fn scan_blood_file_refs(file: str, owner: str, tokens: Vec<BloodTok>, index: BloodIndex) -> Vec<BloodRef> {
+    let out: Vec<BloodRef> = []
+    let shadows: Vec<str> = collect_blood_shadows(tokens)
+    let n: u64 = tokens.len()
+    let depth: u64 = 0
+    let ns: str = ""
+    let i: u64 = 0
+
+    while i < n {
+        let tok: BloodTok = tokens[i]
+        if tok.kind is .Word {
+            if tok.text == "namespace" && depth == 0 {
+                let parsed: (str, u64) = read_blood_namespace(tokens, i + 1)
+                ns = parsed.0
+                let next_i: u64 = parsed.1
+                if next_i > i + 1 {
+                    i = next_i
+                    continue
+                }
+            } else {
+                let prev_is_dot: bool = i > 0 && tokens[i - 1].kind is .Punct && tokens[i - 1].text == "."
+                if !prev_is_dot {
+                    let chain_words: Vec<str> = []
+                    chain_words.push(tok.text.clone())
+                    let mut_j: u64 = i
+                    while mut_j + 2 < n && tokens[mut_j + 1].kind is .Punct && tokens[mut_j + 1].text == "."
+                        && tokens[mut_j + 2].kind is .Word {
+                        chain_words.push(tokens[mut_j + 2].text.clone())
+                        mut_j += 2
+                    }
+                    if chain_words.len() >= 2 {
+                        let mut_k: u64 = chain_words.len() - 1
+                        while mut_k >= 1 {
+                            let prefix: str = join_strings(chain_words.slice(0, mut_k), ".")
+                            let member: str = chain_words[mut_k].clone()
+                            scan_blood_qualified(prefix, member, tok.line, owner, file, index, mut out)
+                            if mut_k == 1 { break }
+                            mut_k -= 1
+                        }
+                    }
+                    if !(i + 1 < n && tokens[i + 1].kind is .Punct && tokens[i + 1].text == ":") {
+                        if !contains_str(shadows, tok.text) && ns.len() > 0 {
+                            for sym in index.symbols {
+                                if sym.name == tok.text && sym.ns == ns && sym.owner != owner {
+                                    add_blood_ref(mut out, owner.clone(), sym.owner.clone(), file.clone(), tok.line, sym.name.clone())
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if tok.kind is .Punct && tok.text == "{" {
+            depth += 1
+        } else if tok.kind is .Punct && tok.text == "}" {
+            if depth > 0 { depth -= 1 }
+        }
+        i += 1
+    }
+
+    out
+}
+
+priv fn scan_blood_project(root: str, all_files: Vec<str>, source_files: Vec<str>, config: Config) -> Vec<BloodRef> needs { std.sys.Fs } {
+    let index: BloodIndex = BloodIndex {
+        symbols: [],
+        namespaces: [],
+        manifests: [],
+    }
+
+    for file in source_files {
+        if extension_lower(file) != "blood" { continue }
+        let owner_opt: Option<str> = owner_for_path(file, config)
+        if owner_opt is .None { continue }
+        let owner: str = owner_opt ?? ""
+        let source: str = read_text_opt(std.path.join(root, file)) ?? ""
+        let tokens: Vec<BloodTok> = tokenize_blood(source)
+        index_blood_file(tokens, owner, mut index)
+    }
+
+    for file in all_files {
+        if basename_rel(file) != "package.blood" { continue }
+        let owner_opt: Option<str> = owner_for_path(manifest_probe(file), config)
+        if owner_opt is .None { continue }
+        let owner: str = owner_opt ?? ""
+        let source: str = read_text_opt(std.path.join(root, file)) ?? ""
+        match parse_blood_package_name(source) {
+            .Some(name) => {
+                index.manifests.push(BloodManifest { name, owner })
+            },
+            .None => {},
+        }
+    }
+
+    let refs: Vec<BloodRef> = []
+    for file in source_files {
+        if extension_lower(file) != "blood" { continue }
+        let owner_opt: Option<str> = owner_for_path(file, config)
+        if owner_opt is .None { continue }
+        let owner: str = owner_opt ?? ""
+        let source: str = read_text_opt(std.path.join(root, file)) ?? ""
+        let tokens: Vec<BloodTok> = tokenize_blood(source)
+        let found: Vec<BloodRef> = scan_blood_file_refs(file, owner, tokens, index)
+        for item in found {
+            refs.push(item.clone())
+        }
+    }
+    refs
+}
