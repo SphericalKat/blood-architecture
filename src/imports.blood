@@ -1,7 +1,8 @@
 namespace layered_architecture
 
 priv fn scan_imports(source: str, ext: str) -> Vec<ScannedImport> {
-    if is_js_ext(ext) { return scan_js_imports(source) }
+    if ext == "vue" || ext == "svelte" { return scan_sfc_imports(source) }
+    if is_js_ext(ext) { return scan_js_imports(source, ext, 0) }
     if ext == "py" { return scan_python_imports(source) }
     if ext == "go" { return scan_go_imports(source) }
     if ext == "rs" { return scan_rust_imports(source) }
@@ -16,418 +17,1254 @@ priv fn make_import(spec: str, names: Vec<str>, line: u64) -> ScannedImport {
     ScannedImport { spec: spec.clone(), names: names.clone(), line }
 }
 
-priv fn scan_js_imports(source: str) -> Vec<ScannedImport> {
+// -----------------------------------------------------------------------------
+// JavaScript / TypeScript / JSX / TSX
+// -----------------------------------------------------------------------------
+
+priv fn scan_js_imports(source: str, ext: str, line_offset: u64) -> Vec<ScannedImport> {
+    let lang: str = if ext == "tsx" {
+        "tsx"
+    } else if ext == "jsx" {
+        "jsx"
+    } else if ext == "ts" || ext == "mts" || ext == "cts" {
+        "ts"
+    } else {
+        "js"
+    }
+
+    let lines = source.lines()
+    let lx: syntax.Lexer = syntax.start(lang)
+    let spans: Vec<syntax.Span> = []
+    let tokens: Vec<JsTok> = []
+
+    for idx in 0..lines.len() {
+        let line: str = lines[idx]
+        syntax.lex_line(mut lx, line, mut spans)
+        for sp in spans {
+            if sp.tone is .Space || sp.tone is .Comment {
+                continue
+            }
+            if sp.start >= sp.end || sp.end > line.len() {
+                continue
+            }
+            let txt: str = line[sp.start..sp.end].clone()
+            if txt.len() == 0 {
+                continue
+            }
+            if sp.tone is .StringLit {
+                tokens.push(JsTok { kind: .Str, text: txt, line: idx + 1 })
+            } else if sp.tone is .Punctuation || sp.tone is .Operator {
+                for b_idx in 0..txt.len() {
+                    let ch: str = txt[b_idx..b_idx + 1].clone()
+                    tokens.push(JsTok { kind: .Punct, text: ch, line: idx + 1 })
+                }
+            } else if sp.tone is .Keyword || sp.tone is .Variable || sp.tone is .Type
+                || sp.tone is .Function || sp.tone is .Property || sp.tone is .Parameter
+                || sp.tone is .Constant || sp.tone is .Plain {
+                tokens.push(JsTok { kind: .Word, text: txt, line: idx + 1 })
+            }
+        }
+    }
+
     let out: Vec<ScannedImport> = []
-    let n: u64 = source.len()
+    let n: u64 = tokens.len()
     let i: u64 = 0
+
     while i < n {
-        let c: u8 = source.byte(i)
-        if c == '/' && i + 1 < n && source.byte(i + 1) == '/' {
-            i = skip_line_comment(source, i + 2)
-        } else if c == '/' && i + 1 < n && source.byte(i + 1) == '*' {
-            i = skip_block_comment(source, i + 2)
-        } else if c == '\'' || c == '"' || c == '`' {
-            i = skip_quoted(source, i)
-        } else if is_ident_start(c) {
-            let start: u64 = i
-            while i < n && is_ident_char(source.byte(i)) { i += 1 }
-            let word: view str = source[start..i]
-            if word == "import" {
-                let j: u64 = skip_js_trivia(source, i)
-                if j < n {
-                    let next: u8 = source.byte(j)
-                    if next == '.' {
-                        i = j + 1
-                    } else if next == '\'' || next == '"' {
-                        let parsed = read_quoted(source, j)
-                        if parsed is .Some(pair) {
-                            let (spec, end): (str, u64) = pair
-                            out.push(make_import(spec, [], line_at(source, start)))
-                            i = end
+        let start_i: u64 = i
+        let tok: JsTok = tokens[i]
+
+        if tok.kind is .Word && tok.text == "import" && !is_js_member_access(tokens, i) {
+            let j: u64 = i + 1
+            if j < n && tokens[j].kind is .Punct && tokens[j].text == "." {
+                i = j + 1
+            } else if j < n && tokens[j].kind is .Str {
+                if extract_js_string_spec(tokens[j].text) is .Some(spec) {
+                    out.push(make_import(spec, [], tok.line + line_offset))
+                }
+                i = j + 1
+            } else if j < n && tokens[j].kind is .Punct && tokens[j].text == "(" {
+                if j + 1 < n && tokens[j + 1].kind is .Str {
+                    if extract_js_string_spec(tokens[j + 1].text) is .Some(spec) {
+                        out.push(make_import(spec, [], tok.line + line_offset))
+                    }
+                }
+                i = j + 2
+            } else {
+                let k: u64 = j
+                let brace_depth: u64 = 0
+                while k < n {
+                    let ktok: JsTok = tokens[k]
+                    if ktok.kind is .Punct && ktok.text == "{" {
+                        brace_depth += 1
+                    } else if ktok.kind is .Punct && ktok.text == "}" {
+                        if brace_depth > 0 { brace_depth -= 1 }
+                    } else if brace_depth == 0 {
+                        if ktok.kind is .Punct && ktok.text == ";" {
+                            break
                         }
-                    } else if next == '(' {
-                        let k: u64 = skip_js_trivia(source, j + 1)
-                        if k < n && (source.byte(k) == '\'' || source.byte(k) == '"' || source.byte(k) == '`') {
-                            let parsed = read_quoted(source, k)
-                            if parsed is .Some(pair) {
-                                let (spec, end): (str, u64) = pair
-                                out.push(make_import(spec, [], line_at(source, start)))
-                                i = end
+                        if ktok.kind is .Word && (ktok.text == "import" || ktok.text == "export") {
+                            break
+                        }
+                        if ktok.kind is .Word && ktok.text == "from" {
+                            if k + 1 < n && tokens[k + 1].kind is .Str {
+                                if extract_js_string_spec(tokens[k + 1].text) is .Some(spec) {
+                                    out.push(make_import(spec, [], tok.line + line_offset))
+                                }
+                                k += 2
+                                break
                             }
                         }
+                    }
+                    k += 1
+                }
+                i = k
+            }
+        } else if tok.kind is .Word && tok.text == "export" && !is_js_member_access(tokens, i) {
+            let j: u64 = i + 1
+            if j < n && tokens[j].kind is .Word && tokens[j].text == "type" {
+                j += 1
+            }
+            if j < n && tokens[j].kind is .Punct && (tokens[j].text == "*" || tokens[j].text == "{") {
+                if tokens[j].text == "{" {
+                    let k: u64 = j + 1
+                    let brace_depth: u64 = 1
+                    let closed_at: u64 = 0
+                    let found_close: bool = false
+                    while k < n {
+                        if tokens[k].kind is .Punct && tokens[k].text == "{" {
+                            brace_depth += 1
+                        } else if tokens[k].kind is .Punct && tokens[k].text == "}" {
+                            brace_depth -= 1
+                            if brace_depth == 0 {
+                                closed_at = k
+                                found_close = true
+                                break
+                            }
+                        } else if tokens[k].kind is .Punct && tokens[k].text == ";" {
+                            break
+                        }
+                        k += 1
+                    }
+                    if found_close {
+                        let after: u64 = closed_at
+                        if after + 1 < n && tokens[after + 1].kind is .Word && tokens[after + 1].text == "from"
+                            && after + 2 < n && tokens[after + 2].kind is .Str {
+                            if extract_js_string_spec(tokens[after + 2].text) is .Some(spec) {
+                                out.push(make_import(spec, [], tok.line + line_offset))
+                            }
+                            i = after + 3
+                        } else {
+                            i = closed_at + 1
+                        }
                     } else {
-                        let found = find_from_specifier(source, j)
-                        if found is .Some(pair) {
-                            let (spec, end): (str, u64) = pair
-                            out.push(make_import(spec, [], line_at(source, start)))
-                            i = end
+                        i = k + 1
+                    }
+                } else {
+                    let k: u64 = j + 1
+                    if k < n && tokens[k].kind is .Word && tokens[k].text == "as" {
+                        k += 1
+                        if k < n && tokens[k].kind is .Word {
+                            k += 1
                         }
                     }
-                }
-            } else if word == "export" {
-                let j: u64 = skip_js_trivia(source, i)
-                if j < n {
-                    let next: u8 = source.byte(j)
-                    let looks_like_reexport: bool = next == '*' || next == '{' || source[j..].starts_with("type ")
-                    if looks_like_reexport {
-                        let found = find_from_specifier(source, j)
-                        if found is .Some(pair) {
-                            let (spec, end): (str, u64) = pair
-                            out.push(make_import(spec, [], line_at(source, start)))
-                            i = end
+                    if k < n && tokens[k].kind is .Word && tokens[k].text == "from" {
+                        if k + 1 < n && tokens[k + 1].kind is .Str {
+                            if extract_js_string_spec(tokens[k + 1].text) is .Some(spec) {
+                                out.push(make_import(spec, [], tok.line + line_offset))
+                            }
+                            i = k + 2
+                        } else {
+                            i = k + 1
                         }
+                    } else {
+                        i = j + 1
                     }
                 }
-            } else if word == "require" {
-                let j: u64 = skip_js_trivia(source, i)
-                if j < n && source.byte(j) == '(' {
-                    let k: u64 = skip_js_trivia(source, j + 1)
-                    if k < n && (source.byte(k) == '\'' || source.byte(k) == '"' || source.byte(k) == '`') {
-                        let parsed = read_quoted(source, k)
-                        if parsed is .Some(pair) {
-                            let (spec, end): (str, u64) = pair
-                            out.push(make_import(spec, [], line_at(source, start)))
-                            i = end
-                        }
-                    }
+            } else {
+                i += 1
+            }
+        } else if tok.kind is .Word && tok.text == "require" && !is_js_member_access(tokens, i) {
+            if i + 3 < n && tokens[i + 1].kind is .Punct && tokens[i + 1].text == "("
+                && tokens[i + 2].kind is .Str
+                && tokens[i + 3].kind is .Punct && tokens[i + 3].text == ")" {
+                if extract_js_string_spec(tokens[i + 2].text) is .Some(spec) {
+                    out.push(make_import(spec, [], tok.line + line_offset))
                 }
+                i += 4
+            } else {
+                i += 1
             }
         } else {
             i += 1
         }
+
+        if i <= start_i {
+            i = start_i + 1
+        }
     }
+
     out
 }
 
-priv fn skip_line_comment(source: str, from: u64) -> u64 {
-    let i: u64 = from
-    while i < source.len() && source.byte(i) != '\n' { i += 1 }
-    i
-}
-
-priv fn skip_block_comment(source: str, from: u64) -> u64 {
-    let i: u64 = from
-    while i + 1 < source.len() {
-        if source.byte(i) == '*' && source.byte(i + 1) == '/' { return i + 2 }
-        i += 1
+priv fn extract_js_string_spec(raw: str) -> Option<str> {
+    if raw.len() < 2 { return .None }
+    let first: u8 = raw.byte(0)
+    let last: u8 = raw.byte(raw.len() - 1)
+    if (first == '\'' && last == '\'') || (first == '"' && last == '"') {
+        return .Some(raw[1..raw.len() - 1].clone())
     }
-    source.len()
-}
-
-priv fn skip_quoted(source: str, start: u64) -> u64 {
-    let quote: u8 = source.byte(start)
-    let i: u64 = start + 1
-    while i < source.len() {
-        let c: u8 = source.byte(i)
-        if c == '\\' && i + 1 < source.len() {
-            i += 2
-        } else if c == quote {
-            return i + 1
-        } else {
-            i += 1
-        }
-    }
-    source.len()
-}
-
-priv fn read_quoted(source: str, start: u64) -> Option<(str, u64)> {
-    if start >= source.len() { return .None }
-    let quote: u8 = source.byte(start)
-    if quote != '\'' && quote != '"' && quote != '`' { return .None }
-    let i: u64 = start + 1
-    while i < source.len() {
-        let c: u8 = source.byte(i)
-        if c == '\\' && i + 1 < source.len() {
-            i += 2
-        } else if c == quote {
-            let spec: str = source[start + 1..i].clone()
-            return .Some((spec, i + 1))
-        } else if quote == '`' && c == '$' && i + 1 < source.len() && source.byte(i + 1) == '{' {
-            return .None
-        } else {
-            i += 1
+    if first == '`' && last == '`' {
+        if !raw.contains("$${") {
+            return .Some(raw[1..raw.len() - 1].clone())
         }
     }
     .None
 }
 
-priv fn skip_js_trivia(source: str, from: u64) -> u64 {
+priv fn is_js_member_access(tokens: Vec<JsTok>, i: u64) -> bool {
+    i > 0 && tokens[i - 1].kind is .Punct && tokens[i - 1].text == "."
+}
+
+// -----------------------------------------------------------------------------
+// Single File Components (.vue and .svelte)
+// -----------------------------------------------------------------------------
+
+priv fn scan_sfc_imports(source: str) -> Vec<ScannedImport> {
+    let out: Vec<ScannedImport> = []
+    let n: u64 = source.len()
+    let i: u64 = 0
+
+    while i < n {
+        if i + 4 <= n && source[i..i + 4] == "<!--" {
+            let end_rel: u64 = source[i + 4..].find("-->") ?? std.u64.MAX
+            if end_rel != std.u64.MAX {
+                i = i + 4 + end_rel + 3
+            } else {
+                i = n
+            }
+            continue
+        }
+
+        if starts_with_tag_ci(source, i, "<template") {
+            let next_idx: u64 = i + 9
+            if next_idx < n && (is_ws(source.byte(next_idx)) || source.byte(next_idx) == '>' || source.byte(next_idx) == '/') {
+                let open_end: u64 = find_tag_open_end(source, i)
+                if is_self_closing_tag(source, i, open_end) {
+                    i = open_end + 1
+                    continue
+                }
+                i = open_end + 1
+                let depth: u64 = 1
+                while i < n && depth > 0 {
+                    if i + 4 <= n && source[i..i + 4] == "<!--" {
+                        let c_rel: u64 = source[i + 4..].find("-->") ?? std.u64.MAX
+                        if c_rel != std.u64.MAX {
+                            i = i + 4 + c_rel + 3
+                        } else {
+                            i = n
+                        }
+                        continue
+                    }
+                    if starts_with_tag_ci(source, i, "<template") {
+                        let k_idx: u64 = i + 9
+                        if k_idx < n && (is_ws(source.byte(k_idx)) || source.byte(k_idx) == '>' || source.byte(k_idx) == '/') {
+                            let inner_open: u64 = find_tag_open_end(source, i)
+                            if !is_self_closing_tag(source, i, inner_open) {
+                                depth += 1
+                            }
+                            i = inner_open + 1
+                            continue
+                        }
+                    }
+                    if starts_with_tag_ci(source, i, "</template") {
+                        let k_idx: u64 = i + 10
+                        if k_idx < n && (is_ws(source.byte(k_idx)) || source.byte(k_idx) == '>') {
+                            let close_end: u64 = find_tag_open_end(source, i)
+                            depth -= 1
+                            i = close_end + 1
+                            continue
+                        }
+                    }
+                    i += 1
+                }
+                continue
+            }
+        }
+
+        if starts_with_tag_ci(source, i, "<style") {
+            let next_idx: u64 = i + 6
+            if next_idx < n && (is_ws(source.byte(next_idx)) || source.byte(next_idx) == '>' || source.byte(next_idx) == '/') {
+                let open_end: u64 = find_tag_open_end(source, i)
+                if is_self_closing_tag(source, i, open_end) {
+                    i = open_end + 1
+                    continue
+                }
+                i = open_end + 1
+                while i < n {
+                    if starts_with_tag_ci(source, i, "</style") {
+                        let k_idx: u64 = i + 7
+                        if k_idx < n && (is_ws(source.byte(k_idx)) || source.byte(k_idx) == '>') {
+                            let close_end: u64 = find_tag_open_end(source, i)
+                            i = close_end + 1
+                            break
+                        }
+                    }
+                    i += 1
+                }
+                continue
+            }
+        }
+
+        if starts_with_tag_ci(source, i, "<script") {
+            let next_idx: u64 = i + 7
+            if next_idx < n && (is_ws(source.byte(next_idx)) || source.byte(next_idx) == '>' || source.byte(next_idx) == '/') {
+                let open_end: u64 = find_tag_open_end(source, i)
+                if is_self_closing_tag(source, i, open_end) {
+                    i = open_end + 1
+                    continue
+                }
+                let open_tag_text: str = source[i..open_end].clone()
+                let script_ext: str = find_sfc_script_lang(open_tag_text)
+                let body_start: u64 = open_end + 1
+                let k: u64 = body_start
+                let found_close: bool = false
+                let close_start: u64 = 0
+                while k < n {
+                    if starts_with_tag_ci(source, k, "</script") {
+                        let c_idx: u64 = k + 8
+                        if c_idx < n && (is_ws(source.byte(c_idx)) || source.byte(c_idx) == '>') {
+                            close_start = k
+                            found_close = true
+                            break
+                        }
+                    }
+                    k += 1
+                }
+                let body_end: u64 = if found_close { close_start } else { n }
+                if body_end > body_start {
+                    let script_body: str = source[body_start..body_end].clone()
+                    let line_offset: u64 = line_at(source, body_start) - 1
+                    let script_imports: Vec<ScannedImport> = scan_js_imports(script_body, script_ext, line_offset)
+                    for imp in script_imports {
+                        out.push(make_import(imp.spec, imp.names, imp.line))
+                    }
+                }
+                if found_close {
+                    let close_end: u64 = find_tag_open_end(source, close_start)
+                    i = close_end + 1
+                } else {
+                    i = n
+                }
+                continue
+            }
+        }
+
+        i += 1
+    }
+
+    out
+}
+
+priv fn to_lower_byte(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + ('a' - 'A') } else { c }
+}
+
+priv fn starts_with_tag_ci(source: str, pos: u64, tag: str) -> bool {
+    if pos + tag.len() > source.len() { return false }
+    for i in 0..tag.len() {
+        if to_lower_byte(source.byte(pos + i)) != to_lower_byte(tag.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn find_tag_open_end(source: str, from: u64) -> u64 {
+    let n: u64 = source.len()
     let i: u64 = from
-    while i < source.len() {
+    let quote: u8 = 0
+    while i < n {
         let c: u8 = source.byte(i)
-        if is_ws(c) {
-            i += 1
-        } else if c == '/' && i + 1 < source.len() && source.byte(i + 1) == '/' {
-            i = skip_line_comment(source, i + 2)
-        } else if c == '/' && i + 1 < source.len() && source.byte(i + 1) == '*' {
-            i = skip_block_comment(source, i + 2)
-        } else {
+        if quote != 0 {
+            if c == quote {
+                quote = 0
+            }
+        } else if c == '"' || c == '\'' {
+            quote = c
+        } else if c == '>' {
             return i
         }
-    }
-    i
-}
-
-priv fn find_from_specifier(source: str, from: u64) -> Option<(str, u64)> {
-    let n: u64 = source.len()
-    let k: u64 = from
-    while k < n {
-        let c: u8 = source.byte(k)
-        if c == '/' && k + 1 < n && source.byte(k + 1) == '/' {
-            k = skip_line_comment(source, k + 2)
-        } else if c == '/' && k + 1 < n && source.byte(k + 1) == '*' {
-            k = skip_block_comment(source, k + 2)
-        } else if c == '\'' || c == '"' || c == '`' {
-            k = skip_quoted(source, k)
-        } else if c == ';' {
-            return .None
-        } else if is_ident_start(c) {
-            let start: u64 = k
-            while k < n && is_ident_char(source.byte(k)) { k += 1 }
-            let word: view str = source[start..k]
-            if word == "from" {
-                let next: u64 = skip_js_trivia(source, k)
-                if next < n && (source.byte(next) == '\'' || source.byte(next) == '"' || source.byte(next) == '`') {
-                    return read_quoted(source, next)
-                }
-                return .None
-            }
-            if word == "import" || word == "export" {
-                return .None
-            }
-        } else {
-            k += 1
-        }
-    }
-    .None
-}
-
-priv fn strip_hash_comment(line: str) -> str {
-    let quote: u8 = 0
-    let i: u64 = 0
-    while i < line.len() {
-        let c: u8 = line.byte(i)
-        if quote != 0 {
-            if c == '\\' && i + 1 < line.len() {
-                i += 2
-                continue
-            }
-            if c == quote { quote = 0 }
-        } else if c == '\'' || c == '"' {
-            quote = c
-        } else if c == '#' {
-            return line[0..i].clone()
-        }
         i += 1
     }
-    line.clone()
+    n
 }
 
-priv fn strip_slashes(line: str) -> str {
-    let quote: u8 = 0
-    let i: u64 = 0
-    while i < line.len() {
-        let c: u8 = line.byte(i)
-        if quote != 0 {
-            if c == '\\' && i + 1 < line.len() {
-                i += 2
-                continue
-            }
-            if c == quote { quote = 0 }
-        } else if c == '"' || c == '`' {
-            quote = c
-        } else if c == '/' && i + 1 < line.len() && line.byte(i + 1) == '/' {
-            return line[0..i].clone()
-        }
-        i += 1
-    }
-    line.clone()
-}
-
-priv fn python_name_list(text: str) -> Vec<str> {
-    let names: Vec<str> = []
-    let cleaned: str = text.replace("(", "").replace(")", "").trim()
-    for raw in cleaned.split(",") {
-        let part: str = raw.trim()
-        if part.len() == 0 || part == "*" { continue }
-        let stop: u64 = python_word_end(part)
-        let name: str = part[0..stop].trim()
-        if name.len() > 0 { names.push(name.clone()) }
-    }
-    names
-}
-
-priv fn python_word_end(text: str) -> u64 {
-    let i: u64 = 0
-    while i < text.len() && !is_ws(text.byte(i)) { i += 1 }
-    i
-}
-
-priv fn scan_python_imports(source: str) -> Vec<ScannedImport> {
-    let out: Vec<ScannedImport> = []
-    let lines = source.lines()
-    for idx in 0..lines.len() {
-        let line: str = strip_hash_comment(lines[idx]).trim()
-        if line.len() == 0 { continue }
-        if line.starts_with("from ") {
-            let rest: str = line[5..].trim()
-            let marker: str = " import "
-            let pos: u64 = rest.find(marker) ?? rest.len()
-            if pos < rest.len() {
-                let module: str = rest[0..pos].trim()
-                let names: Vec<str> = python_name_list(rest[pos + marker.len()..])
-                out.push(make_import(module, names, idx + 1))
-            }
-        } else if line.starts_with("import ") {
-            let rest: str = line[7..].trim()
-            for raw in rest.split(",") {
-                let part: str = raw.trim()
-                if part.len() == 0 { continue }
-                let stop: u64 = python_word_end(part)
-                let module: str = part[0..stop].trim()
-                if module.len() > 0 { out.push(make_import(module, [], idx + 1)) }
-            }
-        }
-    }
-    out
-}
-
-priv fn extract_quoted_on_line(line: str) -> Vec<str> {
-    let out: Vec<str> = []
-    let i: u64 = 0
-    while i < line.len() {
-        let c: u8 = line.byte(i)
-        if c == '"' || c == '`' {
-            let parsed = read_quoted(line, i)
-            if parsed is .Some(pair) {
-                let (spec, end): (str, u64) = pair
-                out.push(spec)
-                i = end
-            } else {
-                i += 1
-            }
+priv fn is_self_closing_tag(source: str, open_pos: u64, end_pos: u64) -> bool {
+    let k: u64 = end_pos
+    while k > open_pos {
+        let prev: u8 = source.byte(k - 1)
+        if is_ws(prev) {
+            k -= 1
         } else {
-            i += 1
+            return prev == '/'
         }
     }
-    out
+    false
 }
 
-priv fn scan_go_imports(source: str) -> Vec<ScannedImport> {
-    let out: Vec<ScannedImport> = []
-    let lines = source.lines()
-    let in_block: bool = false
-    for idx in 0..lines.len() {
-        let code: str = strip_slashes(lines[idx]).trim()
-        if code.len() == 0 { continue }
-        if in_block {
-            if code.starts_with(")") {
-                in_block = false
-            } else {
-                for spec in extract_quoted_on_line(code) {
-                    out.push(make_import(spec, [], idx + 1))
-                }
-            }
-        } else if code.starts_with("import (") || code.starts_with("import(") {
-            in_block = true
-        } else if code.starts_with("import ") || code.starts_with("import\t") {
-            for spec in extract_quoted_on_line(code) {
-                out.push(make_import(spec, [], idx + 1))
-            }
-        }
-    }
-    out
-}
-
-priv fn scan_rust_imports(source: str) -> Vec<ScannedImport> {
-    let out: Vec<ScannedImport> = []
-    let lines = source.lines()
-    for idx in 0..lines.len() {
-        let line: str = strip_slashes(lines[idx])
-        let n: u64 = line.len()
-        let i: u64 = 0
-        while i < n {
-            let c: u8 = line.byte(i)
-            if c == '"' {
-                i = skip_quoted(line, i)
-            } else if is_ident_start(c) {
-                let start: u64 = i
-                while i < n && is_ident_char(line.byte(i)) { i += 1 }
-                let word: str = line[start..i].clone()
-                let k: u64 = i
-                while k < n && is_ws(line.byte(k)) { k += 1 }
-                if k + 1 < n && line.byte(k) == ':' && line.byte(k + 1) == ':' {
-                    out.push(make_import(word, [], idx + 1))
-                    i = k + 2
-                } else if word == "extern" {
-                    let m: u64 = k
-                    while m < n && is_ws(line.byte(m)) { m += 1 }
-                    if m + 5 <= n && line[m..m + 5] == "crate" {
-                        let q: u64 = m + 5
-                        while q < n && is_ws(line.byte(q)) { q += 1 }
-                        if q < n && is_ident_start(line.byte(q)) {
-                            let cstart: u64 = q
-                            while q < n && is_ident_char(line.byte(q)) { q += 1 }
-                            out.push(make_import(line[cstart..q].clone(), [], idx + 1))
-                            i = q
+priv fn find_sfc_script_lang(tag: str) -> str {
+    let lower: str = std.text.ascii_lower_str(tag)
+    let n: u64 = lower.len()
+    let mut_i: u64 = 0
+    while mut_i + 4 <= n {
+        if lower[mut_i..mut_i + 4] == "lang" {
+            let is_boundary_before: bool = mut_i == 0 || is_ws(lower.byte(mut_i - 1))
+            if is_boundary_before {
+                let j: u64 = mut_i + 4
+                while j < n && is_ws(lower.byte(j)) { j += 1 }
+                if j < n && lower.byte(j) == '=' {
+                    j += 1
+                    while j < n && is_ws(lower.byte(j)) { j += 1 }
+                    if j < n {
+                        let q: u8 = lower.byte(j)
+                        if q == '"' || q == '\'' {
+                            let close: str = if q == '"' { "\"" } else { "'" }
+                            let end_rel: u64 = tag[j + 1..].find(close) ?? std.u64.MAX
+                            if end_rel != std.u64.MAX {
+                                let val: str = tag[j + 1..j + 1 + end_rel].trim()
+                                let val_lower: str = std.text.ascii_lower_str(val)
+                                if val_lower == "ts" || val_lower == "typescript" {
+                                    return "ts"
+                                } else if val_lower == "tsx" {
+                                    return "tsx"
+                                } else if val_lower == "jsx" {
+                                    return "jsx"
+                                }
+                            }
                         }
                     }
                 }
+            }
+        }
+        mut_i += 1
+    }
+    "js"
+}
+
+// -----------------------------------------------------------------------------
+// Python
+// -----------------------------------------------------------------------------
+
+priv fn scan_python_imports(source: str) -> Vec<ScannedImport> {
+    let lines = source.lines()
+    let lx: syntax.Lexer = syntax.start("py")
+    let spans: Vec<syntax.Span> = []
+    let tokens: Vec<PyTok> = []
+
+    for idx in 0..lines.len() {
+        let line: str = lines[idx]
+        syntax.lex_line(mut lx, line, mut spans)
+        let line_toks: Vec<PyTok> = []
+
+        for sp in spans {
+            if sp.tone is .Space || sp.tone is .Comment || sp.tone is .StringLit {
+                continue
+            }
+            if sp.start >= sp.end || sp.end > line.len() {
+                continue
+            }
+            let txt: str = line[sp.start..sp.end].clone()
+            if txt.len() == 0 {
+                continue
+            }
+            if sp.tone is .Punctuation || sp.tone is .Operator {
+                for b_idx in 0..txt.len() {
+                    let ch: str = txt[b_idx..b_idx + 1].clone()
+                    line_toks.push(PyTok { kind: .Punct, text: ch, line: idx + 1 })
+                }
+            } else if sp.tone is .Keyword || sp.tone is .Variable || sp.tone is .Type
+                || sp.tone is .Function || sp.tone is .Property || sp.tone is .Parameter
+                || sp.tone is .Constant || sp.tone is .Plain {
+                line_toks.push(PyTok { kind: .Word, text: txt, line: idx + 1 })
+            }
+        }
+
+        if line_toks.len() > 0 {
+            let last_tok: PyTok = line_toks[line_toks.len() - 1]
+            if last_tok.kind is .Punct && last_tok.text == "\\" {
+                for k in 0..line_toks.len() - 1 {
+                    tokens.push(PyTok { kind: line_toks[k].kind, text: line_toks[k].text.clone(), line: line_toks[k].line })
+                }
             } else {
-                i += 1
+                for tok in line_toks {
+                    tokens.push(PyTok { kind: tok.kind, text: tok.text.clone(), line: tok.line })
+                }
+                tokens.push(PyTok { kind: .Newline, text: "\n", line: idx + 1 })
             }
         }
     }
+
+    let out: Vec<ScannedImport> = []
+    let n: u64 = tokens.len()
+    let at_stmt_start: bool = true
+    let i: u64 = 0
+
+    while i < n {
+        let tok: PyTok = tokens[i]
+
+        if tok.kind is .Newline || (tok.kind is .Punct && (tok.text == ";" || tok.text == ":")) {
+            at_stmt_start = true
+            i += 1
+            continue
+        }
+
+        if at_stmt_start && tok.kind is .Word && tok.text == "from" {
+            let stmt_line: u64 = tok.line
+            let j: u64 = i + 1
+            let module: str = ""
+
+            while j < n && tokens[j].kind is .Punct && tokens[j].text == "." {
+                module.push(".")
+                j += 1
+            }
+
+            while j < n && tokens[j].kind is .Word {
+                module.push(tokens[j].text)
+                j += 1
+                if j < n && tokens[j].kind is .Punct && tokens[j].text == "." && j + 1 < n && tokens[j + 1].kind is .Word {
+                    module.push(".")
+                    j += 1
+                } else {
+                    break
+                }
+            }
+
+            if j < n && tokens[j].kind is .Word && tokens[j].text == "import" {
+                j += 1
+                let names: Vec<str> = []
+                let in_parens: bool = false
+                if j < n && tokens[j].kind is .Punct && tokens[j].text == "(" {
+                    in_parens = true
+                    j += 1
+                }
+
+                while j < n {
+                    if in_parens {
+                        if tokens[j].kind is .Newline {
+                            j += 1
+                            continue
+                        }
+                        if tokens[j].kind is .Punct && tokens[j].text == ")" {
+                            j += 1
+                            break
+                        }
+                    } else {
+                        if tokens[j].kind is .Newline || (tokens[j].kind is .Punct && tokens[j].text == ";") {
+                            break
+                        }
+                    }
+
+                    if tokens[j].kind is .Punct && (tokens[j].text == "," || tokens[j].text == "*") {
+                        j += 1
+                        continue
+                    }
+
+                    if tokens[j].kind is .Word {
+                        names.push(tokens[j].text.clone())
+                        j += 1
+                        if j < n && tokens[j].kind is .Word && tokens[j].text == "as" {
+                            j += 1
+                            if j < n && tokens[j].kind is .Word {
+                                j += 1
+                            }
+                        }
+                        continue
+                    }
+
+                    j += 1
+                }
+
+                if module.len() > 0 {
+                    out.push(make_import(module, names, stmt_line))
+                }
+            }
+
+            if j <= i { j = i + 1 }
+            i = j
+            at_stmt_start = false
+            continue
+        }
+
+        if at_stmt_start && tok.kind is .Word && tok.text == "import" {
+            let stmt_line: u64 = tok.line
+            let j: u64 = i + 1
+
+            while j < n {
+                if tokens[j].kind is .Newline || (tokens[j].kind is .Punct && tokens[j].text == ";") {
+                    break
+                }
+
+                let module: str = ""
+                while j < n && tokens[j].kind is .Word {
+                    module.push(tokens[j].text)
+                    j += 1
+                    if j < n && tokens[j].kind is .Punct && tokens[j].text == "." && j + 1 < n && tokens[j + 1].kind is .Word {
+                        module.push(".")
+                        j += 1
+                    } else {
+                        break
+                    }
+                }
+
+                if module.len() > 0 {
+                    out.push(make_import(module, [], stmt_line))
+                }
+
+                if j < n && tokens[j].kind is .Word && tokens[j].text == "as" {
+                    j += 1
+                    if j < n && tokens[j].kind is .Word {
+                        j += 1
+                    }
+                }
+
+                if j < n && tokens[j].kind is .Punct && tokens[j].text == "," {
+                    j += 1
+                    continue
+                }
+
+                break
+            }
+
+            if j <= i { j = i + 1 }
+            i = j
+            at_stmt_start = false
+            continue
+        }
+
+        at_stmt_start = false
+        i += 1
+    }
+
     out
 }
+
+// -----------------------------------------------------------------------------
+// Rust
+// -----------------------------------------------------------------------------
+
+priv fn scan_rust_imports(source: str) -> Vec<ScannedImport> {
+    let lines = source.lines()
+    let lx: syntax.Lexer = syntax.start("rust")
+    let spans: Vec<syntax.Span> = []
+    let tokens: Vec<RustTok> = []
+
+    for idx in 0..lines.len() {
+        let line: str = lines[idx]
+        syntax.lex_line(mut lx, line, mut spans)
+
+        for sp in spans {
+            if sp.tone is .Space || sp.tone is .Comment || sp.tone is .StringLit {
+                continue
+            }
+            if sp.start >= sp.end || sp.end > line.len() {
+                continue
+            }
+            let txt: str = line[sp.start..sp.end].clone()
+            if txt.len() == 0 {
+                continue
+            }
+            if sp.tone is .Punctuation || sp.tone is .Operator {
+                let b_idx: u64 = 0
+                while b_idx < txt.len() {
+                    if b_idx + 1 < txt.len() && txt.byte(b_idx) == ':' && txt.byte(b_idx + 1) == ':' {
+                        tokens.push(RustTok { kind: .Punct, text: "::", line: idx + 1 })
+                        b_idx += 2
+                    } else {
+                        let ch: str = txt[b_idx..b_idx + 1].clone()
+                        tokens.push(RustTok { kind: .Punct, text: ch, line: idx + 1 })
+                        b_idx += 1
+                    }
+                }
+            } else if sp.tone is .Keyword || sp.tone is .Variable || sp.tone is .Type
+                || sp.tone is .Function || sp.tone is .Property || sp.tone is .Parameter
+                || sp.tone is .Constant || sp.tone is .Plain {
+                tokens.push(RustTok { kind: .Word, text: txt, line: idx + 1 })
+            }
+        }
+    }
+
+    let out: Vec<ScannedImport> = []
+    let n: u64 = tokens.len()
+    let i: u64 = 0
+
+    while i < n {
+        let start_i: u64 = i
+        let tok: RustTok = tokens[i]
+
+        if tok.kind is .Word && tok.text == "extern" && i + 2 < n {
+            if tokens[i + 1].kind is .Word && tokens[i + 1].text == "crate" && tokens[i + 2].kind is .Word {
+                out.push(make_import(tokens[i + 2].text, [], tok.line))
+                i += 3
+                continue
+            }
+        }
+
+        if tok.kind is .Word && tok.text == "use" {
+            let use_line: u64 = tok.line
+            let j: u64 = i + 1
+            if j < n && tokens[j].kind is .Punct && tokens[j].text == "::" {
+                j += 1
+            }
+
+            if j < n && tokens[j].kind is .Punct && tokens[j].text == "{" {
+                let brace_depth: u64 = 1
+                let k: u64 = j + 1
+                let expect_entry: bool = true
+
+                while k < n && brace_depth > 0 {
+                    let ktok: RustTok = tokens[k]
+                    if ktok.kind is .Punct && ktok.text == "{" {
+                        brace_depth += 1
+                        k += 1
+                    } else if ktok.kind is .Punct && ktok.text == "}" {
+                        brace_depth -= 1
+                        k += 1
+                    } else if ktok.kind is .Punct && ktok.text == ";" {
+                        break
+                    } else if brace_depth == 1 {
+                        if ktok.kind is .Punct && ktok.text == "," {
+                            expect_entry = true
+                            k += 1
+                        } else if expect_entry {
+                            if ktok.kind is .Punct && ktok.text == "::" {
+                                k += 1
+                                continue
+                            }
+                            if ktok.kind is .Word {
+                                if !is_rust_builtin_root(ktok.text) {
+                                    out.push(make_import(ktok.text, [], use_line))
+                                }
+                                expect_entry = false
+                                k += 1
+                            } else {
+                                k += 1
+                            }
+                        } else {
+                            k += 1
+                        }
+                    } else {
+                        k += 1
+                    }
+                }
+
+                while k < n && !(tokens[k].kind is .Punct && tokens[k].text == ";") {
+                    k += 1
+                }
+                if k < n && tokens[k].kind is .Punct && tokens[k].text == ";" {
+                    k += 1
+                }
+                i = k
+                if i <= start_i { i = start_i + 1 }
+                continue
+            } else if j < n && tokens[j].kind is .Word {
+                if !is_rust_builtin_root(tokens[j].text) {
+                    out.push(make_import(tokens[j].text, [], use_line))
+                }
+                let k: u64 = j + 1
+                while k < n && !(tokens[k].kind is .Punct && tokens[k].text == ";") {
+                    k += 1
+                }
+                if k < n && tokens[k].kind is .Punct && tokens[k].text == ";" {
+                    k += 1
+                }
+                i = k
+                if i <= start_i { i = start_i + 1 }
+                continue
+            }
+        }
+
+        if tok.kind is .Word && i + 1 < n && tokens[i + 1].kind is .Punct && tokens[i + 1].text == "::" && !is_rust_builtin_root(tok.text) {
+            let prev_is_colon: bool = i > 0 && tokens[i - 1].kind is .Punct && tokens[i - 1].text == "::"
+            if !prev_is_colon {
+                out.push(make_import(tok.text, [], tok.line))
+            } else {
+                let is_global: bool = if i == 1 {
+                    true
+                } else if i >= 2 {
+                    let prev2: RustTok = tokens[i - 2]
+                    !(prev2.kind is .Word) && !(prev2.kind is .Punct && (prev2.text == ")" || prev2.text == "]" || prev2.text == ">" || prev2.text == "}"))
+                } else {
+                    false
+                }
+                if is_global {
+                    out.push(make_import(tok.text, [], tok.line))
+                }
+            }
+        }
+
+        i += 1
+    }
+
+    out
+}
+
+priv fn is_rust_builtin_root(name: str) -> bool {
+    name == "self" || name == "super" || name == "crate" || name == "Self"
+}
+
+// -----------------------------------------------------------------------------
+// C / C++
+// -----------------------------------------------------------------------------
 
 priv fn scan_c_imports(source: str) -> Vec<ScannedImport> {
     let out: Vec<ScannedImport> = []
     let lines = source.lines()
+    let lx: syntax.Lexer = syntax.start("c")
+    let spans: Vec<syntax.Span> = []
+
     for idx in 0..lines.len() {
-        let code: str = lines[idx].trim()
-        if !code.starts_with("#") { continue }
-        let rest: str = code[1..].trim()
-        if !rest.starts_with("include") { continue }
-        let after: str = rest[7..].trim()
-        if after.len() < 2 { continue }
-        let open: u8 = after.byte(0)
-        let close: str = if open == '<' { ">" } else if open == '"' { "\"" } else { continue }
-        let end_rel: u64 = after[1..].find(close) ?? std.u64.MAX
-        if end_rel != std.u64.MAX {
-            let end: u64 = end_rel + 1
-            if end > 1 {
-                out.push(make_import(after[1..end].clone(), [], idx + 1))
+        let line: str = lines[idx]
+        syntax.lex_line(mut lx, line, mut spans)
+
+        let non_trivial: Vec<syntax.Span> = []
+        for sp in spans {
+            if !(sp.tone is .Space || sp.tone is .Comment) {
+                non_trivial.push(sp)
+            }
+        }
+        if non_trivial.len() == 0 { continue }
+
+        let first_sp: syntax.Span = non_trivial[0]
+        if first_sp.start >= first_sp.end || first_sp.end > line.len() { continue }
+        let first_txt: str = line[first_sp.start..first_sp.end].clone()
+
+        let after_include_idx: u64 = std.u64.MAX
+        if first_txt.starts_with("#") && first_txt[1..].trim() == "include" {
+            after_include_idx = 1
+        } else if first_txt == "#" && non_trivial.len() > 1 {
+            let second_sp: syntax.Span = non_trivial[1]
+            if second_sp.start < second_sp.end && second_sp.end <= line.len() {
+                let second_txt: str = line[second_sp.start..second_sp.end].clone()
+                if second_txt == "include" {
+                    after_include_idx = 2
+                }
+            }
+        }
+
+        if after_include_idx == std.u64.MAX || after_include_idx >= non_trivial.len() {
+            continue
+        }
+
+        let target_sp: syntax.Span = non_trivial[after_include_idx]
+        if target_sp.start >= target_sp.end || target_sp.end > line.len() { continue }
+        let target_txt: str = line[target_sp.start..target_sp.end].clone()
+
+        if target_sp.tone is .StringLit && target_txt.len() >= 2 && target_txt.byte(0) == '"' && target_txt.byte(target_txt.len() - 1) == '"' {
+            out.push(make_import(target_txt[1..target_txt.len() - 1].clone(), [], idx + 1))
+        } else if target_txt.starts_with("<") {
+            let lt: u64 = target_sp.start
+            let mut_s: u64 = after_include_idx
+            let found_gt: bool = false
+            let gt_pos: u64 = 0
+            while mut_s < non_trivial.len() {
+                let s_sp: syntax.Span = non_trivial[mut_s]
+                if s_sp.start < s_sp.end && s_sp.end <= line.len() {
+                    let s_txt: str = line[s_sp.start..s_sp.end].clone()
+                    let gt_idx: u64 = s_txt.find(">") ?? std.u64.MAX
+                    if gt_idx != std.u64.MAX {
+                        gt_pos = s_sp.start + gt_idx
+                        found_gt = true
+                        break
+                    }
+                }
+                mut_s += 1
+            }
+            if found_gt && gt_pos > lt + 1 {
+                out.push(make_import(line[lt + 1..gt_pos].clone(), [], idx + 1))
             }
         }
     }
+
     out
 }
 
-priv fn scan_dart_imports(source: str) -> Vec<ScannedImport> {
-    let out: Vec<ScannedImport> = []
-    let lines = source.lines()
-    for idx in 0..lines.len() {
-        let code: str = lines[idx].trim()
-        let rest: str = if code.starts_with("import ") {
-            code[7..].trim()
-        } else if code.starts_with("export ") {
-            code[7..].trim()
-        } else if code.starts_with("part ") {
-            code[5..].trim()
+// -----------------------------------------------------------------------------
+// Go (Dedicated tokenizing fallback: syntax has no Go grammar in Blood 0.0.22)
+// -----------------------------------------------------------------------------
+
+// Go uses a dedicated tokenizing fallback because neither pkg/tree_sitter
+// nor pkg/syntax includes a Go grammar/lexer in Blood 0.0.22.
+priv fn scan_go_imports(source: str) -> Vec<ScannedImport> {
+    let tokens: Vec<GoTok> = []
+    let n: u64 = source.len()
+    let i: u64 = 0
+    let line: u64 = 1
+
+    while i < n {
+        let c: u8 = source.byte(i)
+        if c == '\n' {
+            line += 1
+            i += 1
+        } else if is_ws(c) {
+            i += 1
+        } else if c == '/' && i + 1 < n && source.byte(i + 1) == '/' {
+            i += 2
+            while i < n && source.byte(i) != '\n' { i += 1 }
+        } else if c == '/' && i + 1 < n && source.byte(i + 1) == '*' {
+            i += 2
+            while i + 1 < n && !(source.byte(i) == '*' && source.byte(i + 1) == '/') {
+                if source.byte(i) == '\n' { line += 1 }
+                i += 1
+            }
+            if i + 1 < n { i += 2 } else { i = n }
+        } else if c == '\'' {
+            i += 1
+            while i < n {
+                let rc: u8 = source.byte(i)
+                if rc == '\\' && i + 1 < n {
+                    i += 2
+                } else if rc == '\'' {
+                    i += 1
+                    break
+                } else {
+                    if rc == '\n' { line += 1 }
+                    i += 1
+                }
+            }
+        } else if c == '"' {
+            let start_line: u64 = line
+            let s_start: u64 = i + 1
+            i += 1
+            while i < n {
+                let sc: u8 = source.byte(i)
+                if sc == '\\' && i + 1 < n {
+                    i += 2
+                } else if sc == '"' {
+                    let spec: str = source[s_start..i].clone()
+                    tokens.push(GoTok { kind: .Str, text: spec, line: start_line })
+                    i += 1
+                    break
+                } else {
+                    if sc == '\n' { line += 1 }
+                    i += 1
+                }
+            }
+        } else if c == '`' {
+            let start_line: u64 = line
+            let s_start: u64 = i + 1
+            i += 1
+            while i < n {
+                let rc: u8 = source.byte(i)
+                if rc == '`' {
+                    let spec: str = source[s_start..i].clone()
+                    tokens.push(GoTok { kind: .Str, text: spec, line: start_line })
+                    i += 1
+                    break
+                } else {
+                    if rc == '\n' { line += 1 }
+                    i += 1
+                }
+            }
+        } else if c == '(' {
+            tokens.push(GoTok { kind: .LParen, text: "(", line })
+            i += 1
+        } else if c == ')' {
+            tokens.push(GoTok { kind: .RParen, text: ")", line })
+            i += 1
+        } else if c == ';' {
+            tokens.push(GoTok { kind: .Semi, text: ";", line })
+            i += 1
+        } else if c == '.' {
+            tokens.push(GoTok { kind: .Ident, text: ".", line })
+            i += 1
+        } else if is_ident_start(c) {
+            let w_start: u64 = i
+            while i < n && is_ident_char(source.byte(i)) { i += 1 }
+            let w: str = source[w_start..i].clone()
+            if w == "import" {
+                tokens.push(GoTok { kind: .Import, text: "import", line })
+            } else {
+                tokens.push(GoTok { kind: .Ident, text: w, line })
+            }
         } else {
-            continue
-        }
-        if rest.len() == 0 { continue }
-        let quote: u8 = rest.byte(0)
-        if quote != '\'' && quote != '"' { continue }
-        let close: str = if quote == '\'' { "'" } else { "\"" }
-        let end_rel: u64 = rest[1..].find(close) ?? std.u64.MAX
-        if end_rel != std.u64.MAX {
-            let end: u64 = end_rel + 1
-            let spec: str = rest[1..end].clone()
-            out.push(make_import(spec, [], idx + 1))
+            i += 1
         }
     }
+
+    let out: Vec<ScannedImport> = []
+    let t_len: u64 = tokens.len()
+    let idx: u64 = 0
+
+    while idx < t_len {
+        if tokens[idx].kind is .Import {
+            if idx + 1 < t_len && tokens[idx + 1].kind is .LParen {
+                let j: u64 = idx + 2
+                while j < t_len && !(tokens[j].kind is .RParen) {
+                    if tokens[j].kind is .Str {
+                        out.push(make_import(tokens[j].text, [], tokens[j].line))
+                    }
+                    j += 1
+                }
+                if j < t_len && tokens[j].kind is .RParen {
+                    idx = j + 1
+                } else {
+                    idx = j
+                }
+            } else {
+                let j: u64 = idx + 1
+                while j < t_len {
+                    if tokens[j].kind is .Import || tokens[j].kind is .Semi || tokens[j].kind is .LParen || tokens[j].kind is .RParen {
+                        break
+                    }
+                    if tokens[j].kind is .Str {
+                        out.push(make_import(tokens[j].text, [], tokens[j].line))
+                        j += 1
+                        break
+                    }
+                    j += 1
+                }
+                idx = j
+            }
+        } else {
+            idx += 1
+        }
+    }
+
     out
+}
+
+// -----------------------------------------------------------------------------
+// Dart (Dedicated tokenizing fallback: syntax has no Dart grammar in Blood 0.0.22)
+// -----------------------------------------------------------------------------
+
+// Dart uses a dedicated tokenizing fallback because neither pkg/tree_sitter
+// nor pkg/syntax includes a Dart grammar/lexer in Blood 0.0.22.
+priv fn scan_dart_imports(source: str) -> Vec<ScannedImport> {
+    let tokens: Vec<DartTok> = []
+    let n: u64 = source.len()
+    let i: u64 = 0
+    let line: u64 = 1
+
+    while i < n {
+        let c: u8 = source.byte(i)
+        if c == '\n' {
+            line += 1
+            i += 1
+        } else if is_ws(c) {
+            i += 1
+        } else if c == '/' && i + 1 < n && source.byte(i + 1) == '/' {
+            i += 2
+            while i < n && source.byte(i) != '\n' { i += 1 }
+        } else if c == '/' && i + 1 < n && source.byte(i + 1) == '*' {
+            i += 2
+            let depth: u64 = 1
+            while i + 1 < n && depth > 0 {
+                if source.byte(i) == '/' && source.byte(i + 1) == '*' {
+                    depth += 1
+                    i += 2
+                } else if source.byte(i) == '*' && source.byte(i + 1) == '/' {
+                    depth -= 1
+                    i += 2
+                } else {
+                    if source.byte(i) == '\n' { line += 1 }
+                    i += 1
+                }
+            }
+        } else if (c == 'r' || c == 'R') && i + 1 < n && (source.byte(i + 1) == '"' || source.byte(i + 1) == '\'') {
+            let quote_char: u8 = source.byte(i + 1)
+            let is_triple: bool = i + 3 < n && source.byte(i + 2) == quote_char && source.byte(i + 3) == quote_char
+            let start_line: u64 = line
+
+            if is_triple {
+                let s_start: u64 = i + 4
+                i += 4
+                while i < n {
+                    if source.byte(i) == quote_char && i + 2 < n && source.byte(i + 1) == quote_char && source.byte(i + 2) == quote_char {
+                        let spec: str = source[s_start..i].clone()
+                        tokens.push(DartTok { kind: .Str, text: spec, line: start_line })
+                        i += 3
+                        break
+                    } else {
+                        if source.byte(i) == '\n' { line += 1 }
+                        i += 1
+                    }
+                }
+            } else {
+                let s_start: u64 = i + 2
+                i += 2
+                while i < n {
+                    if source.byte(i) == quote_char {
+                        let spec: str = source[s_start..i].clone()
+                        tokens.push(DartTok { kind: .Str, text: spec, line: start_line })
+                        i += 1
+                        break
+                    } else {
+                        if source.byte(i) == '\n' { line += 1 }
+                        i += 1
+                    }
+                }
+            }
+        } else if (c == '"' || c == '\'') && i + 2 < n && source.byte(i + 1) == c && source.byte(i + 2) == c {
+            let quote_char: u8 = c
+            let start_line: u64 = line
+            let s_start: u64 = i + 3
+            i += 3
+            while i < n {
+                let sc: u8 = source.byte(i)
+                if sc == '\\' && i + 1 < n {
+                    i += 2
+                } else if sc == quote_char && i + 2 < n && source.byte(i + 1) == quote_char && source.byte(i + 2) == quote_char {
+                    let spec: str = source[s_start..i].clone()
+                    tokens.push(DartTok { kind: .Str, text: spec, line: start_line })
+                    i += 3
+                    break
+                } else {
+                    if sc == '\n' { line += 1 }
+                    i += 1
+                }
+            }
+        } else if c == '"' || c == '\'' {
+            let quote_char: u8 = c
+            let start_line: u64 = line
+            let s_start: u64 = i + 1
+            i += 1
+            while i < n {
+                let sc: u8 = source.byte(i)
+                if sc == '\\' && i + 1 < n {
+                    i += 2
+                } else if sc == quote_char {
+                    let spec: str = source[s_start..i].clone()
+                    tokens.push(DartTok { kind: .Str, text: spec, line: start_line })
+                    i += 1
+                    break
+                } else {
+                    if sc == '\n' { line += 1 }
+                    i += 1
+                }
+            }
+        } else if c == ';' {
+            tokens.push(DartTok { kind: .Semi, text: ";", line })
+            i += 1
+        } else if c == '{' {
+            tokens.push(DartTok { kind: .LBrace, text: "{", line })
+            i += 1
+        } else if c == '}' {
+            tokens.push(DartTok { kind: .RBrace, text: "}", line })
+            i += 1
+        } else if is_ident_start(c) {
+            let w_start: u64 = i
+            while i < n && is_ident_char(source.byte(i)) { i += 1 }
+            let w: str = source[w_start..i].clone()
+            tokens.push(DartTok { kind: .Word, text: w, line })
+        } else {
+            i += 1
+        }
+    }
+
+    let out: Vec<ScannedImport> = []
+    let at_stmt_start: bool = true
+    let idx: u64 = 0
+    let t_len: u64 = tokens.len()
+
+    while idx < t_len {
+        let tok: DartTok = tokens[idx]
+
+        if tok.kind is .Semi || tok.kind is .RBrace || tok.kind is .LBrace {
+            at_stmt_start = true
+            idx += 1
+            continue
+        }
+
+        if at_stmt_start && tok.kind is .Word && (tok.text == "import" || tok.text == "export" || tok.text == "part") {
+            let directive_line: u64 = tok.line
+            if idx + 1 < t_len && tokens[idx + 1].kind is .Str {
+                out.push(make_import(tokens[idx + 1].text, [], directive_line))
+                idx += 2
+                at_stmt_start = false
+                continue
+            }
+            at_stmt_start = false
+            idx += 1
+            continue
+        }
+
+        at_stmt_start = false
+        idx += 1
+    }
+
+    out
+}
+
+// -----------------------------------------------------------------------------
+// Token Types
+// -----------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum JsTokKind {
+    Word,
+    Str,
+    Punct,
+}
+
+priv struct JsTok {
+    kind: JsTokKind
+    text: str
+    line: u64
+}
+
+@derive(Copy, Eq)
+priv enum PyTokKind {
+    Word,
+    Punct,
+    Newline,
+}
+
+priv struct PyTok {
+    kind: PyTokKind
+    text: str
+    line: u64
+}
+
+@derive(Copy, Eq)
+priv enum RustTokKind {
+    Word,
+    Punct,
+}
+
+priv struct RustTok {
+    kind: RustTokKind
+    text: str
+    line: u64
+}
+
+@derive(Copy, Eq)
+priv enum GoTokKind {
+    Import,
+    Ident,
+    Str,
+    LParen,
+    RParen,
+    Semi,
+}
+
+priv struct GoTok {
+    kind: GoTokKind
+    text: str
+    line: u64
+}
+
+@derive(Copy, Eq)
+priv enum DartTokKind {
+    Word,
+    Str,
+    Semi,
+    LBrace,
+    RBrace,
+}
+
+priv struct DartTok {
+    kind: DartTokKind
+    text: str
+    line: u64
 }

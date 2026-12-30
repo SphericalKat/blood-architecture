@@ -1,0 +1,248 @@
+namespace layered_architecture
+
+priv fn run_git(dir: str, args: Vec<str>) -> Result<str, str> needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, dir)
+    for arg in args {
+        std.sys.arg(mut cmd, arg)
+    }
+    let output: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("Failed to run git. Ensure git is installed and on PATH."),
+    }
+    match output.status {
+        .Code { code } if code == 0 => .Ok(output.stdout),
+        .Code { code } => {
+            let err: str = output.stderr.trim()
+            if err.len() > 0 { .Err(err) } else { .Err("git exited with code ${code}") }
+        },
+        .Signal { number } => .Err("git terminated by signal ${number}"),
+        .Unknown => .Err("git terminated unexpectedly"),
+    }
+}
+
+priv fn matches_subtree(file: str, prefix: str) -> bool {
+    if prefix.len() == 0 { return true }
+    file == prefix || (file.len() > prefix.len() && file.starts_with(prefix) && file.byte(prefix.len()) == '/')
+}
+
+priv fn record_commit(
+    commit_files: Vec<str>,
+    prefix: str,
+    max_commit_files: u64,
+    mut analyzed: u64,
+    mut skipped: u64,
+    mut file_counts: Map<str, u64>,
+    mut pair_counts: Map<str, u64>,
+) {
+    if commit_files.len() == 0 { return }
+    let scoped: Vec<str> = []
+    for file in commit_files {
+        if matches_subtree(file, prefix) && !contains_str(scoped, file) {
+            scoped.push(file.clone())
+        }
+    }
+    if scoped.len() == 0 { return }
+    if commit_files.len() > max_commit_files {
+        skipped += 1
+        return
+    }
+    scoped.sort()
+    analyzed += 1
+    for i in 0..scoped.len() {
+        let f: str = scoped[i]
+        let prev: u64 = file_counts.lookup(f) ?? 0
+        file_counts.insert(f.clone(), prev + 1)
+    }
+    for i in 0..scoped.len() {
+        for j in i + 1..scoped.len() {
+            let key: str = "${scoped[i]}\t${scoped[j]}"
+            let prev: u64 = pair_counts.lookup(key) ?? 0
+            pair_counts.insert(key, prev + 1)
+        }
+    }
+}
+
+priv fn file_owner(rel: str, config: Option<Config>) -> str {
+    match config {
+        .Some(cfg) => owner_for_path(rel, cfg) ?? "",
+        .None => "",
+    }
+}
+
+pub fn analyze_hotspots(target_input: str, limit: u64, since: str, max_commit_files: u64) -> HotspotReport needs { std.sys.Fs, std.sys.Process } {
+    let target: str = std.path.resolve(target_input) ?? std.path.normalize(target_input)
+    if !path_exists(target) {
+        return HotspotReport {
+            ok: false,
+            error: "Path does not exist: ${target}",
+            target,
+            commits_analyzed: 0,
+            commits_skipped: 0,
+            max_commit_files,
+            limit,
+            has_config: false,
+            file_churn: [],
+            co_changes: [],
+            cross_pkg_co_changes: [],
+        }
+    }
+
+    let git_dir: str = if is_file(target) { parent_dir(target) } else { target.clone() }
+    let top_res: Result<str, str> = run_git(git_dir, ["rev-parse", "--show-toplevel"])
+    let repo_root: str = match top_res {
+        .Ok(raw) => {
+            let trimmed: str = raw.trim()
+            std.path.resolve(trimmed) ?? trimmed
+        },
+        .Err(message) => {
+            return HotspotReport {
+                ok: false,
+                error: message,
+                target,
+                commits_analyzed: 0,
+                commits_skipped: 0,
+                max_commit_files,
+                limit,
+                has_config: false,
+                file_churn: [],
+                co_changes: [],
+                cross_pkg_co_changes: [],
+            }
+        },
+    }
+
+    let rel_target: str = std.path.relative(repo_root, target)
+    let prefix: str = if rel_target.len() == 0 || rel_target == "." { "" } else { rel_target }
+
+    let log_args: Vec<str> = ["-c", "core.quotePath=false", "log", "--name-only", "--pretty=format:@@COMMIT@@%H"]
+    if since.len() > 0 {
+        log_args.push("--since=${since}")
+    }
+    let log_res: Result<str, str> = run_git(repo_root, log_args)
+    let log_text: str = match log_res {
+        .Ok(text) => text,
+        .Err(message) => {
+            if message.contains("does not have any commits yet") {
+                ""
+            } else {
+                return HotspotReport {
+                    ok: false,
+                    error: message,
+                    target,
+                    commits_analyzed: 0,
+                    commits_skipped: 0,
+                    max_commit_files,
+                    limit,
+                    has_config: false,
+                    file_churn: [],
+                    co_changes: [],
+                    cross_pkg_co_changes: [],
+                }
+            }
+        },
+    }
+
+    let analyzed: u64 = 0
+    let skipped: u64 = 0
+    let file_counts: Map<str, u64> = Map.new()
+    let pair_counts: Map<str, u64> = Map.new()
+    let current_files: Vec<str> = []
+    let in_commit: bool = false
+
+    for raw_line in log_text.lines() {
+        let line: str = raw_line.trim()
+        if line.starts_with("@@COMMIT@@") {
+            if in_commit {
+                record_commit(current_files, prefix, max_commit_files, mut analyzed, mut skipped, mut file_counts, mut pair_counts)
+                current_files.clear()
+            }
+            in_commit = true
+        } else if in_commit && line.len() > 0 {
+            if !contains_str(current_files, line) {
+                current_files.push(line.clone())
+            }
+        }
+    }
+    if in_commit {
+        record_commit(current_files, prefix, max_commit_files, mut analyzed, mut skipped, mut file_counts, mut pair_counts)
+    }
+
+    let config_opt: Option<Config> = if path_exists(std.path.join(repo_root, CONFIG_FILE)) {
+        load_config(repo_root).config
+    } else if path_exists(std.path.join(target, CONFIG_FILE)) {
+        load_config(target).config
+    } else {
+        .None
+    }
+    let has_config: bool = config_opt is .Some
+
+    let file_churn: Vec<FileChurn> = []
+    file_counts.for_each { file, count =>
+        file_churn.push(FileChurn {
+            file: file.clone(),
+            pkg: file_owner(file, config_opt),
+            count,
+        })
+    }
+    file_churn.sort_by { a, b =>
+        if a.count > b.count { Ordering.Less }
+        else if a.count < b.count { Ordering.Greater }
+        else { Ord.cmp(a.file, b.file) }
+    }
+
+    let co_changes: Vec<CoChangePair> = []
+    let cross_pkg: Vec<CoChangePair> = []
+    pair_counts.for_each { key, count =>
+        let tab: u64 = key.find("\t") ?? std.u64.MAX
+        if tab != std.u64.MAX {
+            let file_a: str = key[0..tab].clone()
+            let file_b: str = key[tab + 1..].clone()
+            let pkg_a: str = file_owner(file_a, config_opt)
+            let pkg_b: str = file_owner(file_b, config_opt)
+            let item = CoChangePair { file_a, file_b, pkg_a, pkg_b, count }
+            if item.pkg_a.len() > 0 && item.pkg_b.len() > 0 && item.pkg_a != item.pkg_b {
+                cross_pkg.push(CoChangePair {
+                    file_a: item.file_a.clone(),
+                    file_b: item.file_b.clone(),
+                    pkg_a: item.pkg_a.clone(),
+                    pkg_b: item.pkg_b.clone(),
+                    count,
+                })
+            }
+            co_changes.push(item)
+        }
+    }
+    co_changes.sort_by { a, b =>
+        if a.count > b.count { Ordering.Less }
+        else if a.count < b.count { Ordering.Greater }
+        else {
+            let first = Ord.cmp(a.file_a, b.file_a)
+            if first is .Equal { Ord.cmp(a.file_b, b.file_b) } else { first }
+        }
+    }
+    cross_pkg.sort_by { a, b =>
+        if a.count > b.count { Ordering.Less }
+        else if a.count < b.count { Ordering.Greater }
+        else {
+            let first = Ord.cmp(a.file_a, b.file_a)
+            if first is .Equal { Ord.cmp(a.file_b, b.file_b) } else { first }
+        }
+    }
+
+    HotspotReport {
+        ok: true,
+        error: "",
+        target,
+        commits_analyzed: analyzed,
+        commits_skipped: skipped,
+        max_commit_files,
+        limit,
+        has_config,
+        file_churn,
+        co_changes,
+        cross_pkg_co_changes: cross_pkg,
+    }
+}

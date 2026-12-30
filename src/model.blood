@@ -10,6 +10,7 @@ pub struct PackageConfig {
 
 pub struct Config {
     pub layers: Vec<str>
+    pub closed_layers: Vec<str>
     pub packages: Vec<PackageConfig>
     pub ignore: Vec<str>
 }
@@ -19,6 +20,11 @@ pub struct PackageSummary {
     pub layer: str
     pub paths: Vec<str>
     pub files: u64
+    pub fan_in: u64
+    pub fan_out: u64
+    pub blast_radius: u64
+    pub dep_cone: u64
+    pub in_cycle: bool
 }
 
 pub struct ImportSite {
@@ -34,6 +40,7 @@ pub struct Edge {
     pub from_layer: str
     pub to_layer: str
     pub direction: str
+    pub skipped_closed: Vec<str>
 }
 
 pub struct Violation {
@@ -47,11 +54,15 @@ pub struct CheckResult {
     pub config_path: str
     pub has_config: bool
     pub layers: Vec<str>
+    pub closed_layers: Vec<str>
     pub packages: Vec<PackageSummary>
     pub edges: Vec<Edge>
+    pub cycles: Vec<Vec<str>>
     pub violations: Vec<Violation>
     pub notes: Vec<str>
     pub files_scanned: u64
+    pub ccd: u64
+    pub balanced_ccd: u64
 }
 
 pub struct LoadResult {
@@ -63,6 +74,14 @@ pub struct ScannedImport {
     pub spec: str
     pub names: Vec<str>
     pub line: u64
+}
+
+pub struct BloodRef {
+    pub from: str
+    pub to: str
+    pub file: str
+    pub line: u64
+    pub spec: str
 }
 
 pub struct InitResult {
@@ -98,4 +117,32 @@ pub struct ResolveContext {
 pub struct AssignedLayers {
     pub layers: Vec<str>
     pub packages: Vec<PackageConfig>
+}
+
+pub struct FileChurn {
+    pub file: str
+    pub pkg: str
+    pub count: u64
+}
+
+pub struct CoChangePair {
+    pub file_a: str
+    pub file_b: str
+    pub pkg_a: str
+    pub pkg_b: str
+    pub count: u64
+}
+
+pub struct HotspotReport {
+    pub ok: bool
+    pub error: str
+    pub target: str
+    pub commits_analyzed: u64
+    pub commits_skipped: u64
+    pub max_commit_files: u64
+    pub limit: u64
+    pub has_config: bool
+    pub file_churn: Vec<FileChurn>
+    pub co_changes: Vec<CoChangePair>
+    pub cross_pkg_co_changes: Vec<CoChangePair>
 }

@@ -27,54 +27,43 @@ priv fn manifest_probe(file: str) -> str {
     if dir.len() == 0 { "__manifest__" } else { "${dir}/__manifest__" }
 }
 
-priv fn first_quoted_value(text: str) -> Option<str> {
-    let i: u64 = 0
-    while i < text.len() {
-        let c: u8 = text.byte(i)
-        if c == '"' || c == '\'' {
-            let parsed = read_quoted(text, i)
-            if parsed is .Some(pair) {
-                let (value, _): (str, u64) = pair
-                return .Some(value)
-            }
-            return .None
-        }
-        i += 1
-    }
-    .None
-}
-
 priv fn toml_package_name(text: str) -> Option<str> {
-    let in_package: bool = false
-    for line in text.lines() {
-        let trimmed: str = line.trim()
-        if trimmed.starts_with("[") {
-            in_package = trimmed == "[package]"
-            continue
-        }
-        if in_package && trimmed.starts_with("name") {
-            let eq: u64 = trimmed.find("=") ?? std.u64.MAX
-            if eq != std.u64.MAX {
-                let value: str = trimmed[eq + 1..].trim()
-                return first_quoted_value(value)
-            }
-        }
+    let doc: toml.Value = try {
+        toml.parse(text)?
+    } catch {
+        toml.Error { .. } => return .None,
     }
-    .None
+    match toml.Value.get_table(doc, "package") {
+        .Some(pkg) => match toml.Value.get_str(pkg, "name") {
+            .Some(name) => {
+                let trimmed: str = name.trim()
+                if trimmed.len() > 0 { .Some(trimmed) } else { .None }
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
 }
 
 priv fn pubspec_name(text: str) -> Option<str> {
-    for line in text.lines() {
-        let trimmed: str = line.trim()
-        if trimmed.starts_with("name:") {
-            let rest: str = trimmed[5..].trim()
-            let end: u64 = 0
-            while end < rest.len() && !is_ws(rest.byte(end)) && rest.byte(end) != '#' { end += 1 }
-            if end > 0 { return .Some(rest[0..end].clone()) }
-            return .None
-        }
+    let doc: yaml.Doc = try {
+        yaml.parse(text)?
+    } catch {
+        yaml.Error { .. } => return .None,
     }
-    .None
+    match doc.root_id() {
+        .Some(root) => match doc.get(root, "name") {
+            .Some(node) => match doc.as_str(node) {
+                .Some(name) => {
+                    let trimmed: str = name.trim()
+                    if trimmed.len() > 0 { .Some(trimmed) } else { .None }
+                },
+                .None => .None,
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
 }
 
 priv fn collect_manifest_names(root: str, files: Vec<str>, config: Config) -> Vec<ManifestName> needs { std.sys.Fs } {

@@ -20,6 +20,7 @@ priv fn load_config(root: str) -> LoadResult needs { std.sys.Fs } {
 priv fn parse_config_value(root: str, parsed: std.json.Value) -> LoadResult needs { std.sys.Fs } {
     let errors: Vec<str> = []
     let layers: Vec<str> = []
+    let closed_layers: Vec<str> = []
     let packages: Vec<PackageConfig> = []
     let ignore: Vec<str> = []
 
@@ -47,6 +48,31 @@ priv fn parse_config_value(root: str, parsed: std.json.Value) -> LoadResult need
     }
     if layers.len() == 0 && errors.len() == 0 {
         errors.push("\"layers\" must be a non-empty array of layer names ordered from lowest to highest.")
+    }
+
+    let closed_val: std.json.Value = parsed.get("closedLayers") ?? .Null
+    match closed_val {
+        .Null => {},
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = items.get(i)
+                match item {
+                    .Str { value } => {
+                        let layer: str = value.clone()
+                        if !contains_str(layers, layer) {
+                            let allowed: str = join_strings(layers, ", ")
+                            errors.push("\"closedLayers\" references unknown layer \"${layer}\"; expected one of: ${allowed}.".clone())
+                        } else if contains_str(closed_layers, layer) {
+                            errors.push("\"closedLayers\" contains duplicate layer \"${layer}\".".clone())
+                        } else {
+                            closed_layers.push(layer)
+                        }
+                    },
+                    _ => errors.push("\"closedLayers\" must contain only strings."),
+                }
+            }
+        },
+        _ => errors.push("\"closedLayers\" must be an array of layer names."),
     }
 
     let packages_val: std.json.Value = parsed.get("packages") ?? .Null
@@ -164,7 +190,7 @@ priv fn parse_config_value(root: str, parsed: std.json.Value) -> LoadResult need
     if errors.len() > 0 {
         LoadResult { config: .None, errors }
     } else {
-        LoadResult { config: .Some(Config { layers, packages, ignore }), errors }
+        LoadResult { config: .Some(Config { layers, closed_layers, packages, ignore }), errors }
     }
 }
 
@@ -186,6 +212,13 @@ priv fn config_to_value(config: Config) -> std.json.Value {
     }
     let root_obj = std.json.object()
     root_obj.push("layers", .List { items: layers_buf })
+    if config.closed_layers.len() > 0 {
+        let closed_buf = std.buf.new<std.json.Value>()
+        for layer in config.closed_layers {
+            closed_buf.push(.Str(layer.clone()))
+        }
+        root_obj.push("closedLayers", .List { items: closed_buf })
+    }
     root_obj.push("packages", packages_obj.finish())
     if config.ignore.len() > 0 {
         let ignore_buf = std.buf.new<std.json.Value>()
